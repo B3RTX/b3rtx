@@ -74,6 +74,8 @@ Every package below is downloaded automatically by the installer:
 | <kbd>F2</kbd> | Show or hide the HUD (race display) |
 | <kbd>Alt</kbd>+<kbd>X</kbd> | Open the RTX Remix menu |
 
+The blur at high speed can be made stronger, weaker, or switched off with **SPEED BLUR** in the game's settings (it needs **MOTION BLUR** on).
+
 ## Performance
 
 ### At a Glance

@@ -1,5 +1,5 @@
 // b3gfx Remix backend: remodelled cars (docs/remix-backend.md, "Remodelled cars"). One file per car, <CAR>.b3car, in B3_REMIX_CARS
-// (default: the folder remix-cars beside the game), its pictures in textures/ there. Written by scratch/car-meshes/tools/car_pack.py;
+// (default: the folder remix-cars beside the game), its pictures in textures/ there. Written by car_pack.py;
 // the layout below and that tool change together (kCarFileVersion).
 //
 // A file says which draws of the original car it replaces, by the content key of the draw (RemixDevice::mesh). Each new part belongs
@@ -133,6 +133,7 @@ public:
             joined_count_ += unsigned(j.parts.size());
         }
         waiting_ = 0;
+        wheels_.clear();
         forget_colours(remix);
     }
     void set_join(bool on) { join_ = on; }
@@ -144,7 +145,10 @@ public:
     void release(remixapi_Interface& remix) {
         for (Car& c : cars_) {
             for (Part& p : c.parts)
+                {
                 for (remixapi_MeshHandle* h : {&p.still, &p.bending}) if (*h) { remix.DestroyMesh(*h); *h = nullptr; }
+                for (remixapi_MeshHandle& h : p.again) if (h) { remix.DestroyMesh(h); h = nullptr; }
+            }
             c.points.clear();
             c.points.shrink_to_fit();
             c.corners.clear();
@@ -164,6 +168,9 @@ public:
 
 private:
     static constexpr std::uint32_t kCarFileVersion = 1;
+    // The runtime finds a moving mesh again by looking for the nearest equal one of the frame before. From about 80 m/s on that is another
+    // wheel of the same car: its picture was carried on from the wrong place and smeared. So each wheel has a mesh of its own.
+    static constexpr unsigned kWheels = 4;
     static constexpr int kBones = 9, kInfluences = 5;   // (bone 8: at rest)
     enum : std::uint32_t { kOpaque = 0, kGlass = 1, kPaint = 2 };      // Material::kind
     enum : std::uint32_t { kLit = 1, kBlend = 2, kDull = 4 };          // Material::flags: glows when its lamp is on; blended by the alpha of its colour picture (spinning rotor discs); paint without lacquer and flakes (containers)
@@ -189,6 +196,7 @@ private:
         std::uint32_t material = 0, side = 0, first_point = 0, points = 0, first_corner = 0, corners = 0;
         bool wheel = false, zoned = false, still_failed = false, bending_failed = false;
         remixapi_MeshHandle still = nullptr, bending = nullptr;
+        remixapi_MeshHandle again[kWheels - 1] = {};   // a wheel's part: the same mesh for the car's other wheels (Draw::nth)
     };
     struct Car {
         std::filesystem::path file;
@@ -411,6 +419,7 @@ private:
     // the parts of one draw, each on its own
     void draw_parts(remixapi_Interface& remix, Car& c, const DrawKey& key, const Draw& d, const float* model, const Colour* paint) {
         const bool dented = d.zones && d.zone_count > 0;
+        const unsigned nth = key.wheel ? wheels_[d.content]++ % kWheels : 0;   // (cars of one kind come one after the other, four wheels each)
         remixapi_Transform bones[kBones];
         if (dented)
             for (int z = 0; z < kBones; ++z)
@@ -428,9 +437,9 @@ private:
                 std::memcpy(m, model, sizeof m);
             }
             const bool bend = dented && p.zoned;
-            remixapi_MeshHandle& mesh = bend ? p.bending : p.still;
+            remixapi_MeshHandle& mesh = bend ? p.bending : nth && p.wheel ? p.again[nth - 1] : p.still;
             if (!mesh && !(bend ? p.bending_failed : p.still_failed)) {
-                mesh = make_mesh(remix, c, {i}, bend, part_tag(c, i, bend));
+                mesh = make_mesh(remix, c, {i}, bend, nth && p.wheel && !bend ? mix(&nth, sizeof nth, part_tag(c, i, bend)) : part_tag(c, i, bend));
                 if (!mesh) (bend ? p.bending_failed : p.still_failed) = true;
             }
             const bool tinted = d.own && (d.own->mode & OwnPaint::kRims) && p.wheel && rim(c.materials[p.material]);
@@ -475,6 +484,8 @@ private:
         for (std::size_t i = 0; i < c.parts.size(); ++i) {
             c.parts[i].still = make_mesh(remix, c, {std::uint32_t(i)}, false, part_tag(c, i, false));
             c.parts[i].still_failed = !c.parts[i].still;
+            if (c.parts[i].wheel && c.parts[i].still)
+                for (unsigned n = 1; n < kWheels; ++n) c.parts[i].again[n - 1] = make_mesh(remix, c, {std::uint32_t(i)}, false, mix(&n, sizeof n, part_tag(c, i, false)));
         }
         log_("car " + c.name + ": " + std::to_string(c.parts.size()) + " parts, " + std::to_string(c.corners.size() / 3) + " triangles, " + std::to_string(c.colours.size()) + " colours");
         return true;
@@ -663,6 +674,7 @@ private:
     std::uint32_t body_car_ = 0;   // the car whose body was drawn last
     std::unordered_map<std::uint64_t, remixapi_MaterialHandle> made_;
     float body_[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};   // the body drawn last (its wheels follow it)
+    std::unordered_map<std::uint64_t, unsigned> wheels_;   // this frame's draws of each wheel part so far
     std::vector<Group> groups_;      // this frame's first waiting_ of them are in use
     std::size_t waiting_ = 0;
     std::unordered_map<std::uint64_t, Joined> joined_;   // by the car and its draws

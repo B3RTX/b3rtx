@@ -9,7 +9,7 @@
 //   effect: bloom_gain, 0.2 at night)
 //   __b3.probe (tests: b3_bloom's stamp of the exposure and the share over the threshold, B3_REMIX_PROBE)
 //   __b3.zoom.mode (0 off, 1 directional, 2 radial), .centre, .radius, .zoom0/1/2 (the three passes' zoom), .gain,
-//   .colour, .amount, .flip
+//   .colour, .amount, .flip, .speed (0 to 1 with the car's speed x SPEED BLUR: the blur that grows with it)
 //   __b3.sun.on, .test (the sky test), .sheet (u0 v0 su sv: the route's corona sheet in sun_corona_atlas.png), .box,
 //   .count, .rect<k> / .uv<k> / .rgb<k> (k < 13)
 //   __b3.drops.count, .aspect, .d<k> (k < 24: centre uv, radius, alpha)
@@ -176,6 +176,9 @@ private:
     // As the SDL renderer's zoom_blur: the directional blur when its amount is above 0 (BlurOut s, BlurIn 1 / s^2,
     // BlurOut s^4), else the radial one (BlurOut z, z^2, z^4; gain 136/128, the mask)
     static void zoom(const remixapi_Interface& api, const FrameParams& fp) {
+        // the speed blur: from 22 m/s (80 km/h), full at 72 m/s (260 km/h)
+        const float quick = std::clamp((fp.drive_speed - 22.0f) / 50.0f, 0.0f, 1.0f);
+        set(api, "__b3.zoom.speed", "%.4f", double(quick * quick * (3.0f - 2.0f * quick) * std::clamp(fp.drive_blur, 0.0f, 2.0f)));
         float zoom[3][2] = {{1, 1}, {1, 1}, {1, 1}};
         if (fp.dblur.amount > 0) {
             float sx = fp.dblur.zoom[0], sy = fp.dblur.zoom[1];

@@ -1,6 +1,7 @@
 #include "coronas.h"
 #include "taillights.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -9,6 +10,13 @@
 #include "b3host/vu_random.h"
 
 namespace b3replay {
+
+// B3_TEST_BOOST=1 (tests): every race car's boost glow is on
+static float boost_level(const Vehicle& v) {
+    static const bool on = std::getenv("B3_TEST_BOOST") != nullptr;
+    return on ? 1.0f : v.corona.boost;
+}
+
 
 namespace {
 namespace fr = b3fp::ref;
@@ -124,7 +132,7 @@ struct Builder {
     void boost(const Vehicle& v, u32 scales[4], const u32 rnd[3]) {
         const CoronaTables* t = v.corona_tables.get();
         // func_0030AAE0 (matched): intensity t = CB3BoostEffectParams +0x14
-        const float bt = v.corona.boost;
+        const float bt = boost_level(v);
         if (!(bt > 0.0f)) return;
         const int red = v.corona.red_boost ? 1 : 0;
         const int a = red ? 2 : 1;
@@ -266,7 +274,7 @@ void build_coronas(const CoronaInputs& in, const std::vector<Vehicle>& vehicles,
     int rot = 0;
     for (const Vehicle* v : cars) {
         if (!v->corona_tables) continue;
-        const float bt = v->corona.boost;
+        const float bt = boost_level(*v);
         if (!(bt > 0.0f)) continue;
         const int red = v->corona.red_boost ? 1 : 0;
         const float size = bt >= 1.0f ? mul(in.k->boost_size[red], bt) : in.k->boost_size[red];

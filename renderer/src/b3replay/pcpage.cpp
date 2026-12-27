@@ -510,10 +510,12 @@ bool PcPage::paint_step(const std::string& ini) {
         for (int p = 0; p < 2; ++p) {
             int& paint = p == 0 ? settings_.car_paint : settings_.p2_car_paint;
             if (!(m >> p & 1)) continue;
-            if (paint != 1) {
+            // (the paint type too: chrome or pearl set in the panel would lie over every colour of the game's; both players share it)
+            if (paint != 1 && settings_.paint_finish == 0) {
                 std::printf("[b3settings] SELECT CAR: the game's colour changed (player %d): CAR PAINT stays Game\n", p + 1);
             } else {
                 paint = 0;
+                settings_.paint_finish = 0;
                 changed = true;
                 ++serial_;
                 std::string why;

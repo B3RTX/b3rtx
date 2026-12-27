@@ -381,6 +381,13 @@ struct FrameParams {
     // x facing), size: the corona's size (m), source: b3replay::CoronaSource, index: the slot's place in its array.
     struct PointLight { float pos[3]; float rgb[3]; float size; std::uint8_t source; std::uint16_t index; };
     std::vector<PointLight> point_lights;
+    // The boost flames at the race cars' exhausts (corona arrays 1 and 2, three sprites an exhaust), for a renderer that does not
+    // draw the effects' sprites (the Remix backend): the mouth, the way the gas goes (unit), the first sprite's colour (GS
+    // bytes, flickering as the game makes it) and size (m).
+    struct Flame { float pos[3]; float dir[3]; float rgb[3]; float size; };
+    std::vector<Flame> flames;
+    float drive_speed = 0;                       // the followed race car's speed (m/s) on the race's own views, for a speed blur; 0 none
+    float drive_blur = 1;                        // and how strong the player wants it (SPEED BLUR: 1 at its default)
     // The front end's garage with a car on show: the middle of the car's floor area and its own axes (left, up, forward; unit length).
     // A device that traces its light puts lamps round the car (the game has only a baked map there); the others ignore it.
     struct Showroom { bool on = false; float at[3] = {0, 0, 0}; float axis[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}; } showroom;

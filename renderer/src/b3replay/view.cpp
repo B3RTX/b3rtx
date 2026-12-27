@@ -2217,7 +2217,16 @@ void View::blur_frame(const Frame& f, b3gfx::FrameParams& fp) const {
     fp.post_game = post_game;
     const RadialBlurIn& b = f.blur;
     const PostIn& p = f.post;
+    fp.drive_speed = 0;
     if (!show_blur) return;
+    // (a speed blur the game itself does not have: b3gfx_remix_fx.h zoom)
+    if (!free_view && !b.crashed) {
+        float dir[3];
+        fp.drive_speed = follow_speed(f, dir);
+        static const char* test = std::getenv("B3_TEST_SPEED");   // (tests: m/s)
+        if (test) fp.drive_speed = float(std::atof(test));
+        fp.drive_blur = radial_scale * 2.0f;
+    }
     // CB3World::Render (post1, §25): CB3DirectionalBlur::Render when UpdateCamera 0x4256C0 returns 1 (and not split-screen
     // Crash), which draws while D_00665F2A is set and its amount >= 1/255 (gp D_004E1010) [C Render's test, L draft];
     // else CB3RadialBlur::Render unless the view's car has crashed (+0x18EA). Captures before post1 lack UpdateCamera's
@@ -3610,6 +3619,11 @@ void View::crash_draws(const Frame& f, std::vector<b3gfx::DrawItem>& out) const 
     if (finish_lines && c.valid && c.finish_known)
         for (const auto& l : c.finish) b3view::add_finish_line(crash_scene, l.pos, l.dir, l.half_h, l.half_w, l.texture, l.rgba, out);
     if (!crash_objects) return;
+    static const bool all_ramps = std::getenv("B3_TOUR_RAMPS") != nullptr;   // tests (tour.h): the ramps of every junction, in any race
+    if (all_ramps) {
+        for (const auto& r : crash_scene.ramps) out.insert(out.end(), r.begin(), r.end());
+        return;
+    }
     const auto& stages = crash_scene.stages;
     const int st = c.valid ? stage_by_id(stages, c.stage) : fallback_stage;
     if (st < 0 || std::size_t(st) >= stages.size() || (c.valid && !c.logic)) return;

@@ -74,8 +74,9 @@ inline std::atomic<bool>& window_away() {
 // at once (a failed route, a stalled loop or a minimised window end it near the cap). A warm cache is far below the cap (route ~0.4 s, preload ~0.3 s), and a run without the scene
 // wait (unpaced shot runs: the golden) is not touched.
 constexpr int kSceneBuildMaxMs = 10000;
-// `extra`: the new look of the track is still loading (b3gfx/extra_loading.h; up to 1 GB, 5 to 20 s): its own limit.
-constexpr int kExtraLoadMaxMs = 40000;
+// `extra`: the new look of the track is still loading (b3gfx/extra_loading.h; up to 1 GB, 5 to 20 s, 52 s on a laptop
+// for the largest track): its own limit. The loading screen moves meanwhile (trackload.h).
+constexpr int kExtraLoadMaxMs = 90000;
 inline bool scene_wait_more(int waited_ms, int max_ms, bool building, bool extra = false) {
     return waited_ms < max_ms || (building && waited_ms < kSceneBuildMaxMs) || (extra && waited_ms < kExtraLoadMaxMs);
 }

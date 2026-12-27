@@ -85,8 +85,10 @@ screenshots, the car pages' pictures, photo mode's shots: these show the SDL ren
 | `B3_REMIX_MOVING` | (none) | a file: every car part and placed object sent, one line a frame (time, frame, c or o, key, place, first axis); large |
 | `B3_REMIX_NAMES` | 1 | 0: no log line per texture, material and mesh |
 | `B3_REMIX_TINT` | 1 | the track's prelit vertex colours kept as an albedo tint, their hue only (brightest channel 1: the baked light's warmth and the green under the trees, not its light and shade); 0: marked as baked lighting and left out |
+| `B3_REMIX_FLAME` | 1 | The boost flames' strength (0: none) |
 | `B3_REMIX_TWO_SIDED` | 0 | 1: every face two-sided (by default the draws the game culls are single-sided) |
 | `B3_REMIX_SMOOTH_NORMALS` | 1 | 0: meshes without normals stay without (flat shaded) |
+| `B3_REMIX_PANES` | 1 | The solid reflection layers behind building windows drawn as dark glass (0: left out, the windows of some buildings are holes in the original look) |
 | `B3_REMIX_LEAF_NORMALS` | 1 | 0: foliage keeps its cards' own normals |
 | `B3_REMIX_CUTOUT_MIPS` | 1 | 0: cut-out textures get the plain mip chain |
 | `B3_REMIX_CUTOUT_LEVELS` | 3 | the most mip levels a cut-out texture gets (1 to 16) |

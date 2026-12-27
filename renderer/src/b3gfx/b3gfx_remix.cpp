@@ -20,6 +20,7 @@
 // Copyright (c) 2026 the burnout3-native contributors. MIT (LICENSE).
 #if defined(_WIN32) && defined(B3GFX_REMIX)
 
+#include "b3asset/crash.h"   // the jump ramps
 #include "b3gfx/b3gfx.h"
 
 #include <SDL3/SDL.h>
@@ -167,6 +168,7 @@ struct TexEntry {
     bool dynamic = false;               // update_texture's (movies): not sent
     std::uint8_t mean_a = 255;          // level 0's mean alpha and its share of texels below half alpha (x255): the draw
     std::uint8_t cut_share = 0;         // list's log (B3_REMIX_DUMP), to tell cutouts from soft layers
+    std::uint8_t empty_share = 0;       // its share of texels with no alpha at all (x255): real holes
     std::uint8_t mean_rgb[3] = {};      // (the log too) level 0's mean colour over its texels at half alpha or more
     bool baked_shadow = false;          // a painted shadow (its raster's name has "shadow" in it): name_texture
     bool mips_remade = false;           // the stored mip chain did not match level 0 (create_texture)
@@ -309,6 +311,7 @@ public:
         baked_shadows_ = env_on("B3_REMIX_BAKED_SHADOWS", false);
         decal_lift_ = env_f("B3_REMIX_DECAL_LIFT", 0.01f);
         smooth_ = env_on("B3_REMIX_SMOOTH_NORMALS", true);
+        flame_ = std::max(0.0f, env_f("B3_REMIX_FLAME", 1.0f));
         cutout_mips_ = env_on("B3_REMIX_CUTOUT_MIPS", true);
         route_light_ = env_on("B3_REMIX_ROUTE_LIGHT", true);
         tint_strength_ = env_f("B3_REMIX_TINT_STRENGTH", 0.3f);
@@ -336,6 +339,7 @@ public:
         glow_night_ = std::max(0.0f, env_f("B3_REMIX_GLOW_NIGHT", 0.6f));
         cutout_levels_ = std::clamp(int(env_f("B3_REMIX_CUTOUT_LEVELS", 3.0f)), 1, 16);
         leaf_normals_ = env_on("B3_REMIX_LEAF_NORMALS", true);
+        panes_ = env_on("B3_REMIX_PANES", true);
         if (const char* v = env("B3_REMIX_SKIP")) skip_tex_ = v;
         dump_ = env_on("B3_REMIX_DUMP", false);
         if (const char* f = env("B3_REMIX_MOVING")) moving_log_ = std::fopen(f, "wb");
@@ -501,20 +505,24 @@ public:
             h = fnv(&t.h, sizeof t.h, h);
             t.hash = nonzero(fnv(t.pixels.data(), std::size_t(t.w) * std::size_t(t.h) * 4, h));
             tracks_.picture(t.hash);
-            if (tracks_.take_changed() && loading_mods_) {
+            const bool other_track = tracks_.take_changed();
+            if (other_track) keep_unused(false);
+            if (other_track && loading_mods_) {
                 extra_.begin(SDL_GetTicks());
                 extra_loading().store(true, std::memory_order_release);
             }
             const std::size_t n0 = std::size_t(t.w) * std::size_t(t.h);
-            std::uint64_t sa = 0, cut = 0, sc[3] = {};
+            std::uint64_t sa = 0, cut = 0, empty = 0, sc[3] = {};
             for (std::size_t i = 0; i < n0; ++i) {
                 const std::uint8_t a = t.pixels[i * 4 + 3];
                 sa += a;
                 cut += a < 128;
+                empty += a < 8;
                 if (a >= 128) for (int c = 0; c < 3; ++c) sc[c] += t.pixels[i * 4 + std::size_t(c)];
             }
             t.mean_a = std::uint8_t(sa / n0);
             t.cut_share = std::uint8_t(cut * 255 / n0);
+            t.empty_share = std::uint8_t(empty * 255 / n0);
             if (n0 > cut) for (int c = 0; c < 3; ++c) t.mean_rgb[c] = std::uint8_t(sc[c] / (n0 - cut));
         } else {
             t.failed = true;   // BC (an HD pack kept compressed: supports_bc is false here, so it should not happen)
@@ -530,6 +538,14 @@ public:
     void update_texture(TextureId& id, int w, int h, const std::uint8_t* rgba) override {
         inner_->update_texture(id, w, h, rgba);
         if (id != kNone) { TexEntry& t = texs_[id]; t.dynamic = true; t.w = w; t.h = h; ++tex_updates_[id]; }
+    }
+    // The runtime keeps textures and geometry that are only out of view (rtx.memory.keepOutOfView in rtx.conf). Those of the last
+    // track never come back into view: at a change of track the keeping is off until the new one is on screen, and they go.
+    void keep_unused(bool on) {
+        if (!remix_.SetConfigVariable || on == keeps_unused_) return;
+        keeps_unused_ = on;
+        remix_.SetConfigVariable("rtx.memory.keepOutOfView", on ? "True" : "False");
+        logf("textures and geometry out of view: %s", on ? "kept while there is room" : "let go (another track)");
     }
     void clear_resources() override {
         hud_drop_pending();
@@ -934,7 +950,7 @@ private:
         const float top = lin(std::max({b[0], b[1], b[2]}) / 255.0f);
         // how much of the paint is metal. A colour: all of it (very light ones less). A grey: silver is metal, but black, white
         // and this game's cream white (a dim 149 146 134, or 108 106 97 on the vans) are pigment under the lacquer; as metal
-        // black came out graphite and white silver. The same sums as tools/paintfind.py's metal() in scratch/car-meshes
+        // black came out graphite and white silver. The same sums as tools/paintfind.py's metal()
         const float hi = std::max({b[0], b[1], b[2]}), lo = std::min({b[0], b[1], b[2]});
         auto ramp = [](float v, float from, float to) { return std::clamp((v - from) / (to - from), 0.0f, 1.0f); };
         const bool grey = 1.0f - lo / hi < 0.25f;
@@ -1396,8 +1412,9 @@ private:
     // kWater: the track's water (blended type 6: the rivers' and lakes' animated surface): a translucent surface whose
     // colour is the texture's hue darkened as the game's vertex colours darken it (B3_REMIX_WATER);
     // kRain: the falling rain's streaks (an emissive-free additive particle)
-    enum class MatKind : std::uint8_t { kOpaque, kGlass, kPaint, kRubber, kFoliage, kGlow, kGlowMask, kWet, kWater, kRain, kSign, kSignRain, kSignNight, kWindow, kShop, kSea, kChassis };
-    static constexpr const char* kKindSuffix[] = {"", "#glass", "#paint", "#rubber", "#foliage", "#glow", "#glow", "#wet", "#water", "#rain", "#sign", "#sign", "#sign", "#windows", "#shop", "#sea", "#chassis"};
+    // kPane: the solid reflection layer behind a building's see-through windows: dark, smooth glass (B3_REMIX_PANES)
+    enum class MatKind : std::uint8_t { kOpaque, kGlass, kPaint, kRubber, kFoliage, kGlow, kGlowMask, kWet, kWater, kRain, kSign, kSignRain, kSignNight, kWindow, kShop, kSea, kChassis, kPane };
+    static constexpr const char* kKindSuffix[] = {"", "#glass", "#paint", "#rubber", "#foliage", "#glow", "#glow", "#wet", "#water", "#rain", "#sign", "#sign", "#sign", "#windows", "#shop", "#sea", "#chassis", "#pane"};
     static bool translucent(MatKind k) { return k == MatKind::kGlass || k == MatKind::kWater; }
     // a material that keeps the draw unblended (the translucent ones, and the sea: an opaque deep-water surface)
     static bool unblended(MatKind k) { return translucent(k) || k == MatKind::kSea; }
@@ -1514,7 +1531,8 @@ private:
         opaque.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
         opaque.albedoConstant = {1.0f, 1.0f, 1.0f};
         opaque.opacityConstant = 1.0f;
-        opaque.roughnessConstant = kind == MatKind::kPaint ? 0.35f : kind == MatKind::kRubber ? 0.85f : kind == MatKind::kFoliage ? 1.0f
+        if (kind == MatKind::kPane) opaque.albedoConstant = {0.12f, 0.12f, 0.12f};
+        opaque.roughnessConstant = kind == MatKind::kPane ? 0.08f : kind == MatKind::kPaint ? 0.35f : kind == MatKind::kRubber ? 0.85f : kind == MatKind::kFoliage ? 1.0f
                                    : kind == MatKind::kWet ? wet_roughness_ : kind == MatKind::kSea ? sea_roughness_ : kind == MatKind::kChassis ? 0.75f
                                    : kind == MatKind::kOpaque && showroom_on_ && garage_floor(tex) ? showroom_floor_ : 0.7f;   // the garage's polished floor
         opaque.metallicConstant = 0.0f;
@@ -1526,7 +1544,7 @@ private:
         // (car paint, 2026-12-23) metal flakes under a thick lacquer, through the energy-conserving BSDF. The
         // coat's IOR above the base's takes the base's own blurred reflection away, so no grey veil lies on the colour.
         // The picture itself stays the material's key and what glows at night. The panels go dark where they turn away
-        // from the light: that is the look the user chose over two lighter ones (2026-12-23).
+        // from the light: that is the look chosen over two lighter ones (2026-12-23).
         wchar_t paint_albedo[24] = {}, paint_metallic[24] = {};
         remixapi_MaterialInfoOpenPbrEXT pbr = {};
         if (kind == MatKind::kPaint && open_pbr_ && paint_metal_ > 0.0f && th) {
@@ -1959,38 +1977,84 @@ private:
     }
 
     // A mesh without normals (the track's type-0 materials carry none: the game prelights them) gets smooth ones: each
-    // vertex the area-weighted sum of the faces round its position (vertices at the same place welded), facing the
+    // vertex the sum of the faces round its position weighted by their angle there (by area a wall's two triangles count
+    // differently at its top and at its bottom, which shows its diagonal; vertices at the same place welded), facing the
     // side the game's counter-clockwise winding makes the front. Without them Remix shades each triangle flat, and the
     // low mountains and terrain show as hard facets.
-    static void smooth_normals(std::vector<remixapi_HardcodedVertex>& verts, const std::vector<std::uint32_t>& idx) {
-        for (const auto& v : verts)
-            if (v.normal[0] != 0.0f || v.normal[1] != 0.0f || v.normal[2] != 0.0f) return;
+    // Only the faces that turn less than kCrease from each other share a normal: a house's walls stay flat up to their
+    // corners (smoothed across them they were shaded like a drum, with dark triangles along their two big triangles). A
+    // vertex whose faces lie in different directions is split.
+    static void smooth_normals(std::vector<remixapi_HardcodedVertex>& verts, std::vector<std::uint32_t>& idx) {
+        // (none: all 0, or the track reader's stand-in, straight up at every vertex. Taken as it is, that one lit walls like
+        // floors, each triangle turned up or down by chance: light and dark triangles on many buildings)
+        bool zero = true, up = true;
+        for (const auto& v : verts) {
+            zero = zero && v.normal[0] == 0.0f && v.normal[1] == 0.0f && v.normal[2] == 0.0f;
+            up = up && std::fabs(v.normal[0]) < 1e-3f && std::fabs(v.normal[1] - 1.0f) < 1e-3f && std::fabs(v.normal[2]) < 1e-3f;
+        }
+        if (!zero && !up) return;
+        constexpr float kCrease = 0.7660f;   // cos 40 degrees
         struct Q { std::int32_t x, y, z; bool operator==(const Q& o) const { return x == o.x && y == o.y && z == o.z; } };
         struct QH { std::size_t operator()(const Q& q) const { return std::size_t(fnv(&q, sizeof q)); } };
         std::unordered_map<Q, std::uint32_t, QH> weld;
         std::vector<std::uint32_t> slot(verts.size());
-        std::vector<std::array<float, 3>> sum;
         for (std::size_t i = 0; i < verts.size(); ++i) {
             const Q q{std::int32_t(std::lround(verts[i].position[0] * 1000.0f)), std::int32_t(std::lround(verts[i].position[1] * 1000.0f)),
                       std::int32_t(std::lround(verts[i].position[2] * 1000.0f))};
-            const auto ins = weld.emplace(q, std::uint32_t(sum.size()));
-            if (ins.second) sum.push_back({0.0f, 0.0f, 0.0f});
-            slot[i] = ins.first->second;
+            slot[i] = weld.emplace(q, std::uint32_t(weld.size())).first->second;
         }
-        for (std::size_t t = 0; t + 2 < idx.size(); t += 3) {
-            const float* a = verts[idx[t]].position;
-            const float* b = verts[idx[t + 1]].position;
-            const float* c = verts[idx[t + 2]].position;
+        const std::size_t tris = idx.size() / 3;
+        std::vector<std::array<float, 4>> face(tris);   // the unit normal and twice the area
+        std::vector<std::vector<std::pair<std::uint32_t, float>>> round(weld.size());   // the faces at a place and their angle there
+        for (std::size_t t = 0; t < tris; ++t) {
+            const float* a = verts[idx[3 * t]].position;
+            const float* b = verts[idx[3 * t + 1]].position;
+            const float* c = verts[idx[3 * t + 2]].position;
             const float e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
             const float n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
-            for (int k = 0; k < 3; ++k)
-                for (int a2 = 0; a2 < 3; ++a2) sum[slot[idx[t + std::size_t(k)]]][std::size_t(a2)] += n[a2];
-        }
-        for (std::size_t i = 0; i < verts.size(); ++i) {
-            const auto& n = sum[slot[i]];
             const float l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-            if (l > 0.0f)
-                for (int a2 = 0; a2 < 3; ++a2) verts[i].normal[a2] = n[std::size_t(a2)] / l;
+            if (!(l > 0.0f)) continue;
+            face[t] = {n[0] / l, n[1] / l, n[2] / l, l};
+            const float* p[3] = {a, b, c};
+            for (std::size_t k = 0; k < 3; ++k) {
+                float u[3], w[3], uu = 0, ww = 0, uw = 0;
+                for (std::size_t x = 0; x < 3; ++x) {
+                    u[x] = p[(k + 1) % 3][x] - p[k][x];
+                    w[x] = p[(k + 2) % 3][x] - p[k][x];
+                    uu += u[x] * u[x]; ww += w[x] * w[x]; uw += u[x] * w[x];
+                }
+                const float angle = std::acos(std::clamp(uw / std::sqrt(uu * ww), -1.0f, 1.0f));
+                round[slot[idx[3 * t + k]]].emplace_back(std::uint32_t(t), angle);
+            }
+        }
+        std::vector<char> used(verts.size(), 0);
+        std::unordered_map<std::uint64_t, std::uint32_t> split;   // (vertex, normal) -> its copy
+        for (std::size_t t = 0; t < tris; ++t) {
+            const auto& f = face[t];
+            if (!(f[3] > 0.0f)) continue;
+            for (std::size_t k = 0; k < 3; ++k) {
+                const std::uint32_t vi = idx[3 * t + k];
+                float n[3] = {0, 0, 0};
+                for (const auto& [o, angle] : round[slot[vi]]) {
+                    const auto& g = face[o];
+                    if (f[0] * g[0] + f[1] * g[1] + f[2] * g[2] >= kCrease)
+                        for (std::size_t a = 0; a < 3; ++a) n[a] += g[a] * angle;
+                }
+                const float l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                for (std::size_t a = 0; a < 3; ++a) n[a] = l > 0.0f ? n[a] / l : f[a];
+                if (!used[vi]) { used[vi] = 1; std::memcpy(verts[vi].normal, n, sizeof n); continue; }
+                const float* h = verts[vi].normal;
+                if (h[0] * n[0] + h[1] * n[1] + h[2] * n[2] > 0.9999f) continue;
+                const std::int32_t w[4] = {std::int32_t(vi), std::int32_t(std::lround(n[0] * 100.0f)), std::int32_t(std::lround(n[1] * 100.0f)),
+                                           std::int32_t(std::lround(n[2] * 100.0f))};
+                const auto ins = split.emplace(fnv(w, sizeof w), std::uint32_t(verts.size()));
+                if (ins.second) {
+                    remixapi_HardcodedVertex d = verts[vi];
+                    std::memcpy(d.normal, n, sizeof n);
+                    verts.push_back(d);
+                }
+                idx[3 * t + k] = ins.first->second;
+            }
         }
     }
 
@@ -2162,6 +2226,7 @@ private:
         t.hash = key;
         t.mean_a = s.mean_a;
         t.cut_share = s.cut_share;
+        t.empty_share = s.empty_share;
         std::memcpy(t.mean_rgb, s.mean_rgb, sizeof t.mean_rgb);
         t.pixels.assign(s.pixels.begin(), s.pixels.begin() + std::ptrdiff_t(std::size_t(s.w) * std::size_t(s.h) * 4));
         const float ref = std::max(c.paint_ref, 1.0f / 255.0f);
@@ -2973,6 +3038,11 @@ private:
         return a;
     }
 
+    // b3view's crash scene: 18 vertices of one wedge, drawn after the fog, tested at half (kCrashRampTest)
+    static bool is_jump_ramp(const DrawItem& it) {
+        return it.post_fog && !it.night_glow && !it.effect && it.textured && it.index_count == std::uint32_t(b3asset::kCrashRampVertices) && it.gs_test == b3asset::kCrashRampTest;
+    }
+
     bool faces_up(const DrawItem& it) {
         const RangeKey rk{it.vertices, it.indices, it.first_index, it.index_count};
         const auto c = up_.find(rk);
@@ -2985,7 +3055,7 @@ private:
             const auto& I = ib->second;
             const float* T = it.model;
             const std::uint32_t tris = it.index_count / 3, step = std::max<std::uint32_t>(1, tris / 64);
-            float up_area = 0, all_area = 0;
+            float up_area = 0, all_area = 0, wall_area = 0, low = 1e9f, high = -1e9f;
             for (std::uint32_t k = 0; k < tris; k += step) {
                 const std::size_t i0 = std::size_t(it.first_index) + 3 * k;
                 if (i0 + 2 >= I.size()) break;
@@ -2996,6 +3066,8 @@ private:
                     if (vi >= V.size()) { ok = false; break; }
                     const float* q = V[vi].pos;
                     for (int a = 0; a < 3; ++a) p[v][a] = T[a] * q[0] + T[4 + a] * q[1] + T[8 + a] * q[2] + T[12 + a];
+                    low = std::min(low, p[v][1]);
+                    high = std::max(high, p[v][1]);
                 }
                 if (!ok) continue;
                 const float e1[3] = {p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]};
@@ -3005,8 +3077,17 @@ private:
                 const float area = std::sqrt(l2);
                 all_area += area;
                 if (l2 > 1e-12f && n[1] * n[1] > 0.49f * l2) up_area += area;
+                if (l2 > 1e-12f && n[1] * n[1] < 0.09f * l2) wall_area += area;
             }
             up = all_area > 0 && up_area >= 0.25f * all_area;
+            // A built thing with flat parts (a billboard's scaffold, a hotel with its roof, a fire escape) has upright walls too; a
+            // marking or a shadow on a slope has next to none. Taken for a marking it was not to be seen at all (27 December 2026).
+            // Left as they were: layers blended by a constant (the far hills' second coat), hills, and the painted mirror
+            // pictures in the water ("reflect", "reflec_bd").
+            if (up && wall_area >= 0.2f * all_area && high - low < 400.0f && !(it.blend_fix >= 0.0f)) {
+                const auto t = texs_.find(it.texture);
+                up = t != texs_.end() && contains_ci(t->second.name, "reflec");
+            }
         }
         up_[rk] = up;
         return up;
@@ -3321,6 +3402,179 @@ private:
         ++drawn_signals_;
     }
 
+    // The boost flames (FrameParams::flames): at every exhaust a soft tongue of fire along the pipe, turned towards the camera, and two
+    // round glows where the game has its sprites, adding their light to the picture. The game's own colour is almost white: then the
+    // fire is blue-white at the pipe and orange at the tip; a colour from the paint menu tints it. Their light on the road is a point
+    // light (source 5). B3_REMIX_FLAME: their strength (0: none).
+    void flames(const FrameParams& fp) {
+        if (!material_override_ || flame_ <= 0.0f || fp.flames.empty()) return;
+        if (!flame_glow_mesh_) {
+            std::vector<remixapi_HardcodedVertex> v(4);
+            for (int k = 0; k < 4; ++k) {
+                const float x = k == 1 || k == 2 ? 1.0f : -1.0f, y = k >= 2 ? 1.0f : -1.0f;
+                v[std::size_t(k)] = {};
+                v[std::size_t(k)].position[0] = x; v[std::size_t(k)].position[1] = y;
+                v[std::size_t(k)].normal[2] = 1.0f;
+                v[std::size_t(k)].texcoord[0] = 0.5f + 0.5f * x; v[std::size_t(k)].texcoord[1] = 0.5f - 0.5f * y;
+                v[std::size_t(k)].color = 0xFFFFFFFFu;
+            }
+            flame_glow_mesh_ = create_mesh(0x464C414D45474C4Full, v, {0, 1, 2, 0, 2, 3}, nullptr, false);
+            // the tongue: from the pipe (z 0, the picture's lower edge) to the tip (z 1), x across
+            for (int k = 0; k < 4; ++k) {
+                v[std::size_t(k)].position[1] = 0.0f; v[std::size_t(k)].position[2] = k >= 2 ? 1.0f : 0.0f;
+                v[std::size_t(k)].normal[1] = 1.0f; v[std::size_t(k)].normal[2] = 0.0f;
+            }
+            flame_core_mesh_ = create_mesh(0x464C414D45434F52ull, v, {0, 1, 2, 0, 2, 3}, nullptr, false);
+            // the glow's picture: white, its alpha falling off softly to nothing at the rim
+            constexpr int N = 64;
+            std::vector<std::uint8_t> px(std::size_t(N) * N * 4, 255);
+            for (int y = 0; y < N; ++y)
+                for (int x = 0; x < N; ++x) {
+                    const float u = (float(x) + 0.5f) / N * 2 - 1, w = (float(y) + 0.5f) / N * 2 - 1, q = std::max(0.0f, 1.0f - std::sqrt(u * u + w * w));
+                    px[(std::size_t(y) * N + std::size_t(x)) * 4 + 3] = std::uint8_t(255.0f * q * q * (0.4f + 0.6f * q) + 0.5f);
+                }
+            const auto picture = [&](std::uint64_t hash, int w, int h) {
+                remixapi_TextureInfo ti = {};
+                ti.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_INFO;
+                ti.hash = hash;
+                ti.width = std::uint32_t(w); ti.height = std::uint32_t(h);
+                ti.depth = ti.mipLevels = 1;
+                ti.format = REMIXAPI_FORMAT_R8G8B8A8_SRGB;
+                ti.data = px.data();
+                ti.dataSize = px.size();
+                remixapi_TextureHandle handle = nullptr;
+                if (remix_.CreateTexture(&ti, &handle) == REMIXAPI_ERROR_CODE_SUCCESS) remix_textures_[hash] = handle;
+            };
+            picture(kFlameTexture, N, N);
+            // the tongues: four of the fire's own colours, four white ones for a colour of the player's
+            constexpr int W = 64, H = 128;
+            px.resize(std::size_t(W) * H * 4);
+            for (int n = 0; n < 2 * kTongues; ++n) {
+                const float ph = 2.4f * float(n % kTongues);
+                for (int y = 0; y < H; ++y)
+                    for (int x = 0; x < W; ++x) {
+                        const float t = 1.0f - (float(y) + 0.5f) / H;   // 0 at the pipe, 1 at the tip
+                        const float sway = t * t * (0.16f * std::sin(5.0f * t + ph) + 0.07f * std::sin(13.0f * t + 2.1f * ph));
+                        const float u = (float(x) + 0.5f) / W * 2 - 1 - sway;
+                        const float wide = (0.34f + 0.30f * std::sin(3.1416f * std::min(1.0f, 0.15f + 0.95f * t))) * std::sqrt(std::max(0.0f, 1.0f - t)) * (1.0f + 0.14f * std::sin(17.0f * t + 1.7f * ph));
+                        const float d = wide > 1e-3f ? std::fabs(u) / wide : 9.0f;
+                        const float body = std::exp(-1.6f * d * d) * std::min(1.0f, t * 14.0f) * std::pow(1.0f - t, 0.8f) * std::clamp((1.0f - std::fabs(u)) * 6.0f, 0.0f, 1.0f);
+                        const float lick = 0.8f + 0.2f * std::sin(23.0f * t + 7.0f * u + 3.0f * ph);
+                        // blue-white -> yellow -> orange -> red, sooner at the rim
+                        static constexpr float kFire[4][3] = {{0.55f, 0.72f, 1.0f}, {1.0f, 0.80f, 0.42f}, {1.0f, 0.50f, 0.13f}, {0.92f, 0.24f, 0.05f}};
+                        const float c = std::clamp(3.0f * (0.85f * t + 0.16f * std::min(d, 1.5f)), 0.0f, 2.999f), m = c - std::floor(c);
+                        std::uint8_t* o = &px[(std::size_t(y) * W + std::size_t(x)) * 4];
+                        for (int k = 0; k < 3; ++k) o[k] = n < kTongues ? std::uint8_t(255.0f * (kFire[int(c)][k] * (1 - m) + kFire[int(c) + 1][k] * m) + 0.5f) : 255;
+                        o[3] = std::uint8_t(255.0f * std::clamp(body * lick, 0.0f, 1.0f) + 0.5f);
+                    }
+                picture(kFlameTexture + 1 + std::uint64_t(n), W, H);
+            }
+        }
+        if (!flame_glow_mesh_ || !flame_core_mesh_) return;
+        const float day = night_ ? 4.0f : rain_ ? 0.5f : 1.0f;   // (as the cars' lamps: the exposure of the day, the rain and the night)
+        std::size_t n = 0;
+        for (const FrameParams::Flame& f : fp.flames) {
+            ++n;
+            const float m = std::max({f.rgb[0], f.rgb[1], f.rgb[2]});
+            if (!(m > 2.0f)) continue;
+            const float level = std::clamp(m / 64.0f, 0.0f, 1.5f);   // (the game's flicker and the boost's strength)
+            float hue[3];
+            for (int k = 0; k < 3; ++k) hue[k] = f.rgb[k] / m;
+            const float lo = std::min({f.rgb[0], f.rgb[1], f.rgb[2]});
+            const bool own = lo > 0.75f * m;   // (the game's near white)
+            // the tongue: its axis the pipe's, its width square to the look from the camera; another one every 50 ms
+            const std::uint64_t beat = SDL_GetTicks() / 50 + std::uint64_t(n) * 7;
+            const float jitter = 0.82f + 0.36f * float((beat * 2654435761u >> 16) & 0xFF) / 255.0f;
+            const float len = std::max(0.3f, f.size) * (0.8f + 0.7f * level) * jitter, half = 0.13f + 0.05f * level;
+            const float look[3] = {f.pos[0] - cam_eye_[0], f.pos[1] - cam_eye_[1], f.pos[2] - cam_eye_[2]};
+            float sx[3] = {f.dir[1] * look[2] - f.dir[2] * look[1], f.dir[2] * look[0] - f.dir[0] * look[2], f.dir[0] * look[1] - f.dir[1] * look[0]};
+            const float sl = std::sqrt(sx[0] * sx[0] + sx[1] * sx[1] + sx[2] * sx[2]);
+            for (int k = 0; k < 3; ++k) sx[k] = sl > 1e-3f ? sx[k] / sl : cam_right_[k];
+            const float sy[3] = {f.dir[1] * sx[2] - f.dir[2] * sx[1], f.dir[2] * sx[0] - f.dir[0] * sx[2], f.dir[0] * sx[1] - f.dir[1] * sx[0]};
+            remixapi_Transform t = {};
+            for (int k = 0; k < 3; ++k) { t.matrix[k][0] = sx[k] * half; t.matrix[k][1] = sy[k] * half; t.matrix[k][2] = f.dir[k] * len; t.matrix[k][3] = f.pos[k]; }
+            static constexpr float kWhite[3] = {1, 1, 1}, kWarm[3] = {1.0f, 0.52f, 0.18f}, kPipe[3] = {0.62f, 0.76f, 1.0f};
+            flame_part(flame_core_mesh_, t, own ? kWhite : hue, 10.0f * day * flame_, 1 + int(beat % kTongues) + (own ? 0 : kTongues), std::min(1.0f, 0.6f + 0.4f * level));
+            // the glows: a wide faint one 0.14 m out and a small bright one at the pipe
+            static constexpr float kOut[2] = {0.14f, 0.05f}, kSize[2] = {1.0f, 0.4f}, kStrength[2] = {0.35f, 1.0f};
+            for (int j = 0; j < 2; ++j) {
+                const float r = 0.5f * f.size * kSize[j];
+                remixapi_Transform q = {};
+                for (int k = 0; k < 3; ++k) {
+                    q.matrix[k][0] = cam_right_[k] * r; q.matrix[k][1] = cam_up_[k] * r; q.matrix[k][2] = -cam_fwd_[k] * r;
+                    // (a little towards the camera, so the bumper does not cut the glow in half)
+                    q.matrix[k][3] = f.pos[k] + f.dir[k] * kOut[j] - cam_fwd_[k] * 0.12f;
+                }
+                flame_part(flame_glow_mesh_, q, !own ? hue : j ? kPipe : kWarm, 5.0f * day * flame_, 0, std::min(1.0f, level) * kStrength[j]);
+            }
+            ++drawn_flames_;
+        }
+        if (drawn_flames_ && SDL_GetTicks() - flames_at_ > 1000 && flames_logged_ < 40) {   // (once for each time cars start to boost)
+            ++flames_logged_;
+            const auto& f = fp.flames.front();
+            logf("boost flames: %zu exhausts, colour %.0f %.0f %.0f, size %.2f m, %.1f m from the camera", fp.flames.size(), double(f.rgb[0]), double(f.rgb[1]), double(f.rgb[2]), double(f.size),
+                 std::sqrt(double((f.pos[0] - cam_eye_[0]) * (f.pos[0] - cam_eye_[0]) + (f.pos[1] - cam_eye_[1]) * (f.pos[1] - cam_eye_[1]) + (f.pos[2] - cam_eye_[2]) * (f.pos[2] - cam_eye_[2]))));
+        }
+        if (drawn_flames_) flames_at_ = SDL_GetTicks();
+    }
+    static constexpr std::uint64_t kFlameTexture = 0x464C414D45544500ull;   // the glow; + 1.. the tongues
+    static constexpr int kTongues = 4;
+    void flame_part(remixapi_MeshHandle mesh, const remixapi_Transform& t, const float rgb[3], float intensity, int picture, float alpha) {
+        const std::uint32_t q = std::uint32_t(picture) | std::min<std::uint32_t>(0xFFFF, std::uint32_t(intensity * 10.0f + 0.5f)) << 16;
+        remixapi_MaterialHandle& mat = flame_mats_[q];
+        if (!mat) {
+            wchar_t tex[24] = {};
+            std::swprintf(tex, 24, L"0x%016llX", static_cast<unsigned long long>(kFlameTexture + std::uint64_t(picture)));
+            remixapi_MaterialInfoOpaqueEXT op = {};
+            op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+            op.albedoConstant = {1.0f, 1.0f, 1.0f};
+            op.opacityConstant = 1.0f;
+            op.roughnessConstant = 1.0f;
+            op.alphaTestType = 7;
+            op.useDrawCallAlphaState = 1;
+            remixapi_MaterialInfo mi = {};
+            mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
+            mi.pNext = &op;
+            mi.hash = nonzero(fnv(&q, sizeof q, 0x464C414D45ull));
+            mi.albedoTexture = tex; mi.emissiveTexture = tex;   // (the colour is each instance's texture factor)
+            mi.emissiveColorConstant = {1.0f, 1.0f, 1.0f};
+            // (an adding layer's strength is rtx.emissiveBlendOverrideEmissiveIntensity, 0.2, x the material's own)
+            mi.emissiveIntensity = intensity * 5.0f;
+            mi.spriteSheetRow = mi.spriteSheetCol = 1;
+            mi.filterMode = 1;
+            if (remix_.CreateMaterial(&mi, &mat) != REMIXAPI_ERROR_CODE_SUCCESS) mat = nullptr;
+            if (!mat) return;
+        }
+        remixapi_InstanceInfo ii = {};
+        ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+        ii.mesh = mesh;
+        ii.doubleSided = 1;
+        ii.transform = t;
+        remixapi_InstanceInfoMaterialOverrideEXT mo = {};
+        mo.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_OVERRIDE_EXT;
+        mo.material = mat;
+        ii.pNext = &mo;
+        remixapi_InstanceInfoBlendEXT bl = {};
+        ii.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_PARTICLE;
+        bl.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT;
+        bl.tFactor = std::uint32_t(alpha * 255.0f + 0.5f) << 24 | std::uint32_t(rgb[0] * 255.0f + 0.5f) << 16 | std::uint32_t(rgb[1] * 255.0f + 0.5f) << 8 |
+                     std::uint32_t(rgb[2] * 255.0f + 0.5f);
+        bl.textureColorArg1Source = bl.textureAlphaArg1Source = kArgTexture;
+        bl.textureColorArg2Source = bl.textureAlphaArg2Source = kArgTFactor;
+        bl.textureColorOperation = bl.textureAlphaOperation = kOpModulate;
+        bl.writeMask = 0xF;
+        bl.alphaTestCompareOp = kCmpAlways;
+        bl.alphaBlendEnabled = 1;
+        bl.srcColorBlendFactor = kBlendSrcAlpha;
+        bl.dstColorBlendFactor = kBlendOne;
+        bl.colorBlendOp = kBlendOpAdd;
+        bl.srcAlphaBlendFactor = kBlendOne;
+        bl.dstAlphaBlendFactor = kBlendZero;
+        bl.alphaBlendOp = kBlendOpAdd;
+        mo.pNext = &bl;
+        remix_.DrawInstance(&ii);
+    }
+
     enum Skip { kSkipOverlay, kSkipSky, kSkipLine, kSkipReflection, kSkipEffect, kSkipNight, kSkipDynamic, kSkipNoMesh, kSkipBakedShadow, kSkipFaded, kSkipCount };
 
     static bool at_origin(const float (&m)[16]) {
@@ -3369,7 +3623,18 @@ private:
         const bool track = it.shading == Shading::kTrack;
         const bool blended = it.blend == Blend::kAlpha;
         const bool fix = blended && it.blend_fix >= 0.0f;
-        if (track && (it.track_type == 2 || (it.track_type == 1 && blended && !fix))) {
+        if (track && it.track_type == 2 && !blended && panes_ && !pane_) {
+            // drawn solid, it is what shows through a building's windows: without it they are holes. Dark glass here, and
+            // what it mirrors is traced
+            DrawItem p = it;
+            p.textured = false;
+            p.gs_test = 0;
+            pane_ = true;
+            draw_item(p);
+            pane_ = false;
+            return;
+        }
+        if (track && !pane_ && (it.track_type == 2 || (it.track_type == 1 && blended && !fix))) {
             ++skipped_[kSkipReflection];
             return;
         }
@@ -3383,6 +3648,17 @@ private:
         if (track && blended && !baked_shadows_ && it.textured) {
             const auto t = texs_.find(it.texture);
             if (t != texs_.end() && t->second.baked_shadow) { ++skipped_[kSkipBakedShadow]; return; }
+        }
+        // Crash mode's jump ramps: the game draws the wedge blended over the finished picture. Taken for a marking on the ground
+        // (blended, facing up) it had nothing solid under it and could be seen through: it is a solid thing here
+        if (track && blended && is_jump_ramp(it)) {
+            DrawItem p = it;
+            p.blend = Blend::kOpaque;
+            const auto t = texs_.find(it.texture);
+            if (t == texs_.end() || t->second.cut_share < 13) p.gs_test = 0;   // (a picture with holes keeps its test)
+            p.post_fog = false;
+            draw_item(p);
+            return;
         }
         if (!skip_tex_.empty() && it.textured) {   // B3_REMIX_SKIP: textures left out by name (diagnostics)
             const auto t = texs_.find(it.texture);
@@ -3470,7 +3746,7 @@ private:
             const auto t = texs_.find(it.texture);
             sea = t != texs_.end() && !t->second.name.empty() && (',' + sea_names_ + ',').find(',' + t->second.name + ',') != std::string::npos;
         }
-        const MatKind kind = car_glass ? MatKind::kGlass
+        const MatKind kind = pane_ ? MatKind::kPane : car_glass ? MatKind::kGlass
                              : car && paint_ ? (it.car().wheel ? MatKind::kRubber : chassis_ && chassis_part(it) ? MatKind::kChassis : MatKind::kPaint)
                              : lamp ? (glow_mask ? MatKind::kGlowMask : MatKind::kGlow)
                              : sign ? (night_ ? MatKind::kSignNight : rain_ ? MatKind::kSignRain : MatKind::kSign) : sea ? MatKind::kSea : water ? MatKind::kWater : wet ? MatKind::kWet
@@ -3508,6 +3784,21 @@ private:
         // (the red X markers): plainly blended Remix drew them not at all (remix-25), as decals over what lies behind
         // them they barely showed (remix-28). B3_REMIX_CUTOUT=0: every blended draw blended.
         const bool on_ground = track && blended && !unblended(kind) && !additive && faces_up(it);
+        // A building whose windows (or walls: the hotel tower of the waterfront) are half see-through in its picture, over the painted
+        // reflection the game draws behind them: that layer is left out here (kSkipReflection), and cut out at half alpha the
+        // windows were holes, or the walls were missing. A picture without real holes makes a solid front; what it mirrors
+        // is traced. Clear glass (nearly all of it under half alpha) stays as it is.
+        if (cutout_ && track && blended && !fix && !unblended(kind) && !additive && textured && !on_ground) {
+            const auto t = texs_.find(it.texture);
+            if (t != texs_.end() && t->second.empty_share <= 2 && t->second.cut_share >= 13 && t->second.cut_share < 200) {
+                DrawItem p = it;
+                p.blend = Blend::kOpaque;
+                p.gs_test = 0;
+                ++solid_fronts_;
+                draw_item(p);
+                return;
+            }
+        }
         const bool cutout = cutout_ && track && blended && !unblended(kind) && !additive && textured && !on_ground;
         // a FIX blend under half of an opaque texture (a whole mesh drawn faint over the scene, e.g. the mountains' second
         // layer): left out. As a path traced layer it is a dark see-through sheet in front of everything near it.
@@ -4207,6 +4498,8 @@ private:
         drawn_cars_ = 0;
         drawn_cutouts_ = 0;
         drawn_decals_ = 0;
+        drawn_flames_ = 0;
+        solid_fronts_ = 0;
         drawn_signals_ = 0;
         drawn_rain_ = 0;
         drawn_beads_ = 0;
@@ -4248,6 +4541,7 @@ private:
                 fx_.stars(remix_, night_ && game_stars_ && cam_valid_ ? nn.stars : 0.0f, cam, mv);
             }
             point_lights(fp);
+            flames(fp);
         }
         if (hud_) {
             std::vector<DrawItem> ov;
@@ -4262,6 +4556,11 @@ private:
             draw_hud(fp, ov, w, h, has3d);
         }
         const remixapi_ErrorCode e = remix_.Present(nullptr);
+        if (!keeps_unused_) {   // 2 s of the new track on screen
+            const std::uint64_t now = SDL_GetTicks();
+            if (!world_since_ || !has3d || extra_loading().load(std::memory_order_acquire)) world_since_ = now;
+            else if (now - world_since_ > 2000) { world_since_ = 0; keep_unused(true); }
+        }
         if (loading_mods_) {
             const bool loads = extra_.step(SDL_GetTicks(), loading_mods_());
             if (extra_loading().exchange(loads, std::memory_order_acq_rel) != loads) logf("the new look: %s at %s", loads ? "loading" : "loaded", local_time().c_str());
@@ -4375,6 +4674,12 @@ private:
     unsigned drawn_rain_ = 0;
     unsigned light_src_[6] = {};   // the frame's sphere lights by CoronaSource (the stats line)
     remixapi_MeshHandle signal_mesh_ = nullptr;
+    float flame_ = 1.0f;               // B3_REMIX_FLAME: the boost flames' strength (0: none)
+    remixapi_MeshHandle flame_glow_mesh_ = nullptr, flame_core_mesh_ = nullptr;
+    std::unordered_map<std::uint32_t, remixapi_MaterialHandle> flame_mats_;
+    unsigned drawn_flames_ = 0;
+    unsigned flames_logged_ = 0;
+    std::uint64_t flames_at_ = 0;
     std::unordered_map<std::uint32_t, remixapi_MaterialHandle> signal_mats_;
     float tint_strength_ = 0.3f;
     std::string sign_names_;   // B3_REMIX_SIGNS: blended track textures the game shows unlit (the red X markers)
@@ -4489,6 +4794,8 @@ private:
     TextureId next_painted_ = 0x70000000u;   // (far above the device's own numbers)
     RemixTracks tracks_;   // which track's mod is loaded
     using LoadingModCount = std::uint32_t (__stdcall*)();
+    bool keeps_unused_ = true;                 // keep_unused
+    std::uint64_t world_since_ = 0;
     LoadingModCount loading_mods_ = nullptr;   // the runtime's remixapi_GetLoadingModCount; null: an older runtime
     ExtraLoading extra_;
     RemixStatic static_;   // the draws registered once
@@ -4505,6 +4812,8 @@ private:
     std::unordered_map<RangeKey, bool, RangeKeyHash> up_;   // blended draw range -> it lies on the ground (faces_up)
     std::unordered_map<RangeKey, std::uint32_t, RangeKeyHash> valpha_;   // draw range -> its largest vertex alpha
     float decal_lift_ = 0.01f;
+    bool panes_ = true, pane_ = false;   // the reflection layers behind windows as dark glass; one is being drawn
+    unsigned solid_fronts_ = 0;   // see-through building fronts drawn solid (draw_item)
     bool smooth_ = true, leaf_normals_ = true, cutout_mips_ = true;
     int cutout_levels_ = 3;   // a cut-out texture's mip levels at most (B3_REMIX_CUTOUT_LEVELS)
     std::string skip_tex_;

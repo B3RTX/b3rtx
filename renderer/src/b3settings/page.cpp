@@ -647,9 +647,9 @@ Content build_content(const Settings& s, const Env& env) {
     {
         Tab t{"EFFECTS", {}};
         t.rows.push_back(section(20, "POST"));
-        t.rows.push_back(toggle(kRowBlur, "MOTION BLUR", s.motion_blur, "The game's speed blur."));
-        t.rows.push_back(slider(kRowRadial, "BOOST BLUR", 11, std::size_t(std::clamp(s.radial_blur, 0, 100) / 10),
-                                std::to_string(std::clamp(s.radial_blur, 0, 100) / 10 * 10) + "%", "The radial blur while boosting. 50% is the default."));
+        t.rows.push_back(toggle(kRowBlur, "MOTION BLUR", s.motion_blur, "All blur: at speed, while boosting and in crashes. Off also turns SPEED BLUR off."));
+        t.rows.push_back(slider(kRowRadial, "SPEED BLUR", 11, std::size_t(std::clamp(s.radial_blur, 0, 100) / 10),
+                                std::to_string(std::clamp(s.radial_blur, 0, 100) / 10 * 10) + "%", s.motion_blur ? "The blur towards the edges at speed and while boosting. 50% is the default." : "Does nothing now: MOTION BLUR above is off."));
         t.rows.push_back(choice(kRowBloomLevel, "BLOOM", {"Off", "Soft", "Standard"}, s.bloom ? std::size_t(std::clamp(s.bloom_level, 1, 2)) : 0,
                                 "The glow around bright lights. Soft: a gentle glow that keeps the detail of signs and sky. Standard: the game's own, strong glow."));
         t.rows.push_back(choice(kRowPost, "POST QUALITY", {"PS2", "PC"}, s.post_pc ? 1 : 0,

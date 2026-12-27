@@ -57,6 +57,8 @@
 #include "b3asset/png.h"
 #include "fpspanel.h"
 #include "skiphint.h"
+#include "trackload.h"
+#include "../b3gfx/extra_loading.h"
 #include "modoverlay.h"   // sdk2b: the code mods' 2D
 #include "notice.h"   // mac5
 #include "b3report/bug_report.h"   // test builds: F10's bug report
@@ -1415,6 +1417,27 @@ static void corona_lights(const View& view, b3gfx::FrameParams& fp) {
         pl.index = std::uint16_t(n);
         fp.point_lights.push_back(pl);
     }
+    // the boost flames: three slots an exhaust, along its axis (coronas.cpp boost: 0.08, 0.14 and 0.18 m out)
+    fp.flames.clear();
+    for (int a = 1; a <= 2; ++a)
+        for (std::size_t n = 0; n + 2 < ca.slot[a].size(); n += 3) {
+            const CoronaSlot& s = ca.slot[a][n];
+            const CoronaSlot& e = ca.slot[a][n + 2];
+            b3gfx::FrameParams::Flame fl;
+            float l = 0;
+            for (int k = 0; k < 3; ++k) { fl.dir[k] = e.pos[k] - s.pos[k]; l += fl.dir[k] * fl.dir[k]; }
+            l = std::sqrt(l);
+            if (!(l > 1e-5f)) continue;
+            for (int k = 0; k < 3; ++k) { fl.dir[k] /= l; fl.pos[k] = s.pos[k] - 0.08f * fl.dir[k]; fl.rgb[k] = s.col[k]; }
+            fl.size = s.col[3];
+            fp.flames.push_back(fl);
+            b3gfx::FrameParams::PointLight pl;
+            for (int k = 0; k < 3; ++k) { pl.pos[k] = fl.pos[k] + 0.25f * fl.dir[k]; pl.rgb[k] = s.col[k]; }
+            pl.size = fl.size;
+            pl.source = std::uint8_t(CoronaSource::kBoost);
+            pl.index = std::uint16_t(a << 8 | n / 3);
+            fp.point_lights.push_back(pl);
+        }
 }
 
 // perf4 (warmcache.h): the warm-up list's file: $B3_WARM_CACHE, else (the window) warm_cache.txt beside the settings file
@@ -2752,6 +2775,7 @@ int run_live_window(const LiveOptions& o) {
     std::uint64_t photo_ns = 0;
     FpsPanel fps_panel;   // gsoff1: the FPS COUNTER setting or --fps-counter
     SkipHint skip_hint;   // mac5: the video skip hint (native_play)
+    TrackLoad track_load;   // the loading screen while the track's new look loads
     RaceTimeLabel race_label;   // todrace: the track page's DAY / NIGHT label (native_play)
     PaintSelPrompt paint_prompt;   // paintsel: the PAINT prompt on SELECT CAR (native_play)
     ReplayPrompt replay_prompt;    // replayview: the REPLAY prompt on a results page (native_play)
@@ -3031,6 +3055,7 @@ int run_live_window(const LiveOptions& o) {
                 // as if the game's own camera stood there: the backdrops and the water of that part of the track, the track culled
                 // against that view (so the frame times are a race's), without the zoom blur and the HUD
                 f.cam.m = pcam.m;
+                tour.bring_car(f.vehicles, pcam);
                 for (int k = 0; k < 3; ++k) f.cam.lod_pos[k] = pcam.m.r[3][k];
                 if (const int u = b3view::WaterTable::nearest_unit(ls.view.hi.model, pcam.m.r[3]); u >= 0 && std::size_t(u) < ls.view.water.backdrops.size()) {
                     f.current_unit = u;
@@ -3077,6 +3102,7 @@ int run_live_window(const LiveOptions& o) {
             double x = display_x(clock, ls.feed, o, delay, now);
             if (const long hold = ls.hold_before_race(); hold >= 0) x = std::min(x, double(hold));   // loadlag1
             frontend = ls.frontend_frame(x, f);
+            if (frontend) f.hud = track_load.frame(f.hud, ls.feed.at(ls.feed.last()).host_fonts, ls.feed.models().hud.textures, b3gfx::extra_loading().load(std::memory_order_acquire), double(SDL_GetTicks()) * 1e-3);
             if (frontend) ls.view.frontend_frame(*dev, f, ls.feed.models().heads, ls.feed.models().hud.textures, float(w) / float(h > 0 ? h : 1), w, h, fp, items);
         }
         if (o.native_pad) {   // mac5 (menumouse.h): the mouse against the frame on screen; the cursor; typed text
