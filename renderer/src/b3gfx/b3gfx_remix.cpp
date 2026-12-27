@@ -1482,23 +1482,14 @@ private:
         const auto t = texs_.find(tex);
         return t != texs_.end() && t->second.name == "CP_floor";
     }
-    // The garage's yellow parking lines are bars 10.7 cm high in the game's file, which nobody saw in a picture without shadows. Path
-    // traced they float over the floor: their sides go, and their tops lie on the floor like paint
+    // The garage's yellow parking lines hang 2.1 cm over the floor in the game's file, which nobody saw in a picture without shadows.
+    // Path traced they float: they lie on the floor (at 0.0014 m) like paint
     bool garage_lines(TextureId tex) const {
         const auto t = texs_.find(tex);
-        return t != texs_.end() && t->second.name == "Chgo_HrdShldr";
+        return t != texs_.end() && t->second.name == "CP_decal";
     }
-    static void paint_on_floor(std::vector<remixapi_HardcodedVertex>& verts, std::vector<std::uint32_t>& idx) {
-        constexpr float kPaint = 0.0017f;   // (m; the floor lies at 0.0014. Seen from low, 3 mm over a mirror was a thick black edge)
-        std::vector<std::uint32_t> tops;
-        for (std::size_t t = 0; t + 2 < idx.size(); t += 3) {
-            const float *a = verts[idx[t]].position, *b = verts[idx[t + 1]].position, *c = verts[idx[t + 2]].position;
-            const auto [low, high] = std::minmax({a[1], b[1], c[1]});
-            if (high - low < 0.01f) tops.insert(tops.end(), {idx[t], idx[t + 1], idx[t + 2]});
-        }
-        if (tops.empty()) return;
-        idx = std::move(tops);
-        for (auto& v : verts) v.position[1] = kPaint;
+    static void paint_on_floor(std::vector<remixapi_HardcodedVertex>& verts) {
+        for (auto& v : verts) v.position[1] = 0.0017f;
     }
     remixapi_MaterialHandle material(TextureId tex, bool textured, MatKind kind, std::uint64_t emis = 0) {
         std::uint64_t th = textured ? remix_texture(tex) : 0;
@@ -2092,7 +2083,7 @@ private:
         if (is_flag(it)) flag_positions(verts);   // (after the content key: the mesh keeps the name a mod knows it by)
         else if (const auto p = positions_.find(content); p != positions_.end() && p->second.size() == verts.size())
             for (std::size_t k = 0; k < verts.size(); ++k) std::memcpy(verts[k].texcoord, p->second[k].data(), sizeof verts[k].texcoord);
-        if (in_showroom_ && garage_lines(it.texture)) paint_on_floor(verts, idx);
+        if (in_showroom_ && garage_lines(it.texture)) paint_on_floor(verts);
         if (leaf) foliage_normals(verts, idx);
         else if (smooth_) smooth_normals(verts, idx);
         if (flip)
