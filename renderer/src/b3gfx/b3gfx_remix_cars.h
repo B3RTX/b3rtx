@@ -1,5 +1,5 @@
 // b3gfx Remix backend: remodelled cars (docs/remix-backend.md, "Remodelled cars"). One file per car, <CAR>.b3car, in B3_REMIX_CARS
-// (default: the folder remix-cars beside the game), its pictures in textures/ there. Written by car_pack.py;
+// (default: the folder remix-cars beside the game), its pictures in textures/ there. Written by scratch/car-meshes/tools/car_pack.py;
 // the layout below and that tool change together (kCarFileVersion).
 //
 // A file says which draws of the original car it replaces, by the content key of the draw (RemixDevice::mesh). Each new part belongs
@@ -207,6 +207,7 @@ private:
     struct Own {
         Colour colour{};   // picture: this paint's key; albedo, metal_map: the textures' hashes as text; normal: the car's
         int finish = 0;
+        std::uint32_t car = 0;
         bool ready = false, failed = false;
         std::uint64_t last = 0;   // the frame that used it last
         std::future<OwnPaintPictures> work;
@@ -307,15 +308,43 @@ private:
         j.ready = true;
     }
 
+    // a paint whose worker is done gets its textures. False: still being made
+    bool take_in(remixapi_Interface& remix, std::uint64_t key, Own& o) {
+        if (o.ready || o.failed) return true;
+        if (o.work.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        const OwnPaintPictures made = o.work.get();
+        o.failed = !made.ok;
+        for (int i = 0; i < 2 && !o.failed; ++i) {
+            const std::vector<std::uint8_t>& pixels = i ? made.metal : made.albedo;
+            remixapi_TextureInfo ti = {};
+            ti.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_INFO;
+            ti.hash = mix(&i, sizeof i, key);
+            ti.width = std::uint32_t(made.size_w);
+            ti.height = std::uint32_t(made.size_h);
+            ti.depth = 1;
+            ti.mipLevels = std::uint32_t(made.levels);
+            ti.format = i ? REMIXAPI_FORMAT_R8G8B8A8_UNORM : REMIXAPI_FORMAT_R8G8B8A8_SRGB;
+            ti.data = pixels.data();
+            ti.dataSize = pixels.size();
+            o.failed = remix.CreateTexture(&ti, &o.textures[i]) != REMIXAPI_ERROR_CODE_SUCCESS;
+            char* name = i ? o.colour.metal_map : o.colour.albedo;
+            std::snprintf(name, sizeof o.colour.albedo, "0x%016llX", static_cast<unsigned long long>(ti.hash));
+        }
+        log_("car " + cars_[o.car].name + ": the player's own paint " + (o.failed ? "cannot be made, the game's colour stays" : "made") + ", " + std::to_string(made.size_w) + " texels wide");
+        if (o.failed) return true;
+        std::memcpy(o.colour.edge, made.edge, sizeof o.colour.edge);
+        o.ready = true;
+        return true;
+    }
     const Colour* own_colour(remixapi_Interface& remix, std::uint32_t car, const Colour& base, const OwnPaint& p) {
         const int mode = p.mode & ~OwnPaint::kRims;
         if (!mode) return &base;
         std::uint64_t key = mix(&mode, sizeof mode, mix(&base.picture, sizeof base.picture, mix("own paint", 9)));
         if (mode & OwnPaint::kRecolour) { key = mix(p.main, sizeof p.main, key); key = mix(p.second, sizeof p.second, key); }
         if (mode & OwnPaint::kDecals) key = mix(p.decal, sizeof p.decal, key);
-        const auto shown = [&]() -> const Colour* {   // meanwhile
+        const auto shown = [&]() -> const Colour* {   // meanwhile (the game's own body colour: at once, never the paint before it)
             const auto s = shown_.find(car);
-            if (s == shown_.end()) return &base;
+            if (s == shown_.end() || !(mode & OwnPaint::kRecolour)) return &base;
             const auto o = own_.find(s->second);
             if (o == own_.end() || !o->second->ready) return &base;
             o->second->last = frame_;
@@ -323,11 +352,13 @@ private:
         };
         auto at = own_.find(key);
         if (at == own_.end()) {
-            for (const auto& kv : own_) if (!kv.second->ready && !kv.second->failed) return shown();   // one at a time (a colour being dragged)
+            // one at a time (a colour being dragged). Whoever asks takes the finished one in: nobody may want its colour any more
+            for (const auto& kv : own_) if (!take_in(remix, kv.first, *kv.second)) return shown();
             auto o = std::make_unique<Own>();
             o->colour = base;
             o->colour.picture = key;
             o->finish = mode & OwnPaint::kFinish;
+            o->car = car;
             const std::filesystem::path pictures = folder_ / L"textures";
             o->work = std::async(std::launch::async, [p, albedo = pictures / base.albedo, metal = *base.metal_map ? pictures / base.metal_map : std::filesystem::path()] {
                 std::vector<std::uint8_t> a, m;
@@ -341,31 +372,8 @@ private:
         Own& o = *at->second;
         o.last = frame_;
         if (o.failed) return &base;
-        if (!o.ready) {
-            if (o.work.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return shown();
-            const OwnPaintPictures made = o.work.get();
-            o.failed = !made.ok;
-            for (int i = 0; i < 2 && !o.failed; ++i) {
-                const std::vector<std::uint8_t>& pixels = i ? made.metal : made.albedo;
-                remixapi_TextureInfo ti = {};
-                ti.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_INFO;
-                ti.hash = mix(&i, sizeof i, key);
-                ti.width = std::uint32_t(made.size_w);
-                ti.height = std::uint32_t(made.size_h);
-                ti.depth = 1;
-                ti.mipLevels = std::uint32_t(made.levels);
-                ti.format = i ? REMIXAPI_FORMAT_R8G8B8A8_UNORM : REMIXAPI_FORMAT_R8G8B8A8_SRGB;
-                ti.data = pixels.data();
-                ti.dataSize = pixels.size();
-                o.failed = remix.CreateTexture(&ti, &o.textures[i]) != REMIXAPI_ERROR_CODE_SUCCESS;
-                char* name = i ? o.colour.metal_map : o.colour.albedo;
-                std::snprintf(name, sizeof o.colour.albedo, "0x%016llX", static_cast<unsigned long long>(ti.hash));
-            }
-            log_("car " + cars_[car].name + ": the player's own paint " + (o.failed ? "cannot be made, the game's colour stays" : "made") + ", " + std::to_string(made.size_w) + " texels wide");
-            if (o.failed) return &base;
-            std::memcpy(o.colour.edge, made.edge, sizeof o.colour.edge);
-            o.ready = true;
-        }
+        if (!take_in(remix, key, o)) return shown();
+        if (o.failed) return &base;
         shown_[car] = key;
         return &o.colour;
     }

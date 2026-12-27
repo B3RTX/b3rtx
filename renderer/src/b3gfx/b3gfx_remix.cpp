@@ -934,7 +934,7 @@ private:
         const float top = lin(std::max({b[0], b[1], b[2]}) / 255.0f);
         // how much of the paint is metal. A colour: all of it (very light ones less). A grey: silver is metal, but black, white
         // and this game's cream white (a dim 149 146 134, or 108 106 97 on the vans) are pigment under the lacquer; as metal
-        // black came out graphite and white silver. The same sums as tools/paintfind.py's metal()
+        // black came out graphite and white silver. The same sums as tools/paintfind.py's metal() in scratch/car-meshes
         const float hi = std::max({b[0], b[1], b[2]}), lo = std::min({b[0], b[1], b[2]});
         auto ramp = [](float v, float from, float to) { return std::clamp((v - from) / (to - from), 0.0f, 1.0f); };
         const bool grey = 1.0f - lo / hi < 0.25f;
@@ -1489,7 +1489,7 @@ private:
         return t != texs_.end() && t->second.name == "Chgo_HrdShldr";
     }
     static void paint_on_floor(std::vector<remixapi_HardcodedVertex>& verts, std::vector<std::uint32_t>& idx) {
-        constexpr float kPaint = 0.004f;   // (m; the floor lies at 0.001)
+        constexpr float kPaint = 0.0017f;   // (m; the floor lies at 0.0014. Seen from low, 3 mm over a mirror was a thick black edge)
         std::vector<std::uint32_t> tops;
         for (std::size_t t = 0; t + 2 < idx.size(); t += 3) {
             const float *a = verts[idx[t]].position, *b = verts[idx[t + 1]].position, *c = verts[idx[t + 2]].position;
@@ -1535,7 +1535,7 @@ private:
         // (car paint, 2026-12-23) metal flakes under a thick lacquer, through the energy-conserving BSDF. The
         // coat's IOR above the base's takes the base's own blurred reflection away, so no grey veil lies on the colour.
         // The picture itself stays the material's key and what glows at night. The panels go dark where they turn away
-        // from the light: that is the look chosen over two lighter ones (2026-12-23).
+        // from the light: that is the look the user chose over two lighter ones (2026-12-23).
         wchar_t paint_albedo[24] = {}, paint_metallic[24] = {};
         remixapi_MaterialInfoOpenPbrEXT pbr = {};
         if (kind == MatKind::kPaint && open_pbr_ && paint_metal_ > 0.0f && th) {
