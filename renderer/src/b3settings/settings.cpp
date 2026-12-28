@@ -601,4 +601,45 @@ float fov_tangent_scale(int fov) {
     return float(std::tan(double(fov) * half) / std::tan(double(kGameFov) * half));
 }
 
+Settings remix_settings(Settings s) {
+    const Settings d;
+    s.split_layout = d.split_layout;
+    s.latency = d.latency;
+    s.lead = d.lead;
+    s.frames_in_flight = d.frames_in_flight;
+    s.msaa = d.msaa;
+    s.filter = d.filter;
+    s.upscaling = d.upscaling;
+    s.render_scale = d.render_scale;
+    s.dither = d.dither;
+    s.ps2_output = d.ps2_output;
+    s.ps2_texture_lod = d.ps2_texture_lod;
+    s.ps2_reflection_map = d.ps2_reflection_map;
+    s.xbox_textures = d.xbox_textures;
+    s.hd_texture_memory = d.hd_texture_memory;
+    s.car_reflections = d.car_reflections;
+    s.reflect_distance = d.reflect_distance;
+    s.reflect_detail = d.reflect_detail;
+    s.reflect_update = d.reflect_update;
+    s.reflect_resolution = d.reflect_resolution;
+    s.shadows = d.shadows;
+    s.specular = d.specular;
+    s.coronas = d.coronas;
+    s.whole_track = d.whole_track;
+    s.post_pc = d.post_pc;
+    s.surface_detail = d.surface_detail;
+    s.ambient_occlusion = d.ambient_occlusion;
+    s.sun_shadows = d.sun_shadows;
+    s.prop_shadows = d.prop_shadows;
+    s.tunnel_lights = d.tunnel_lights;
+    s.road_reflections = d.road_reflections;
+    s.lamp_shadows = d.lamp_shadows;
+    s.headlight_beams = d.headlight_beams;
+    s.lamp_haze = d.lamp_haze;
+    s.mirror_mode = d.mirror_mode;
+    s.graphics_api = d.graphics_api;
+    s.hd_textures = false;
+    return s;
+}
+
 }  // namespace b3settings

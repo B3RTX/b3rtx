@@ -1,5 +1,7 @@
 // pcpage.cpp -- the PC SETTINGS page in the native renderer (pcpage.h).
 #include "pcpage.h"
+#include "pcsettings.h"
+#include "b3gfx/b3gfx.h"
 #include "b3port/file_url.h"
 
 #include <algorithm>
@@ -192,6 +194,7 @@ bool PcPage::frame(const std::array<std::uint8_t, 32>& pad, float seconds, const
 #if defined(_WIN32)
     env.graphics_api = true;   // d3d12: the GRAPHICS API row
 #endif
+    env.remix = b3gfx::kRemixOnly;
     env.hd_pack = (std::getenv("B3_HD_PACK") != nullptr && *std::getenv("B3_HD_PACK")) || b3asset::hd_textures() != nullptr;
     env.hd_pack_loaded = b3asset::hd_textures() != nullptr;
     env.xbox_textures = !b3asset::hd_xbox_folder().empty();   // xboximport: the XBOX TEXTURES row
@@ -446,6 +449,7 @@ bool PcPage::close_page(const std::string& ini) {
         const b3settings::Settings before = settings_;
         const bool saved = !ini.empty() && b3settings::save_merged(ini, saved_, settings_, &why);
         if (saved) {
+            settings_ = settings_in_effect(settings_);
             saved_ = settings_;
             if (!(settings_ == before)) ++serial_, changed = true;   // another program's changes taken in: applied too
         }
@@ -499,6 +503,7 @@ bool PcPage::ask_frame(const b3settings::Input& in, const b3settings::Env& env, 
 bool PcPage::save_now(const std::string& ini, std::string& why) {
     if (ini.empty()) { why = "no ini"; return false; }
     if (!b3settings::save_merged(ini, saved_, settings_, &why)) return false;
+    settings_ = settings_in_effect(settings_);
     saved_ = settings_;
     return true;
 }

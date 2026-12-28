@@ -27,8 +27,7 @@ int sun_shadow_side(const b3settings::Settings& s) {
 // cars far away are drawn from those too (each part is one mesh that stays on the graphics card)
 bool remodelled_cars() {
     static const bool on = [] {
-        const char* r = std::getenv("B3_RENDERER");
-        if (!r || std::strcmp(r, "remix") != 0) return false;
+        if (!b3gfx::kRemixOnly) return false;
         if (const char* e = std::getenv("B3_REMIX_NEW_CARS"); e && *e == '0') return false;
         const char* folder = std::getenv("B3_REMIX_CARS");
         std::error_code ec;
@@ -37,6 +36,10 @@ bool remodelled_cars() {
     return on;
 }
 }  // namespace
+
+b3settings::Settings settings_in_effect(b3settings::Settings s) {
+    return b3gfx::kRemixOnly ? b3settings::remix_settings(std::move(s)) : s;
+}
 
 void apply_view(View& v, const b3settings::Settings& s) {
     // split2p: both views' effects (split screen keeps player 2's in View::view2_state, swapped in for its view only: it

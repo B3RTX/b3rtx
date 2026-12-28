@@ -522,6 +522,12 @@ void paths_to_install(Settings& s, const std::filesystem::path& install);
 void paths_from_install(Settings& s, const std::filesystem::path& install);
 bool load_file(const std::string& path, Settings& s, std::string* why = nullptr);   // false: no file (s unchanged)
 bool save_file(const std::string& path, const Settings& s, std::string* why = nullptr);
+// The settings as a build drawn by RTX Remix uses them: every row that Remix's picture does not have (anti-aliasing, render
+// scale, the graphics API ...) or that would damage it (mirrored view, streamed track, HD pack: the remade textures are found
+// by the game's own) at its default, the rest as given. The page leaves the same rows out (Env::remix). The file keeps the
+// player's values: they still count for the game without Remix, which reads the same file.
+Settings remix_settings(Settings s);
+
 // settingsui: the launcher and the game both edit pc_settings.ini; each writes only what it changed. `mine` with every
 // ini key it has as `base` (what this program last read or wrote) taken from `disk` (the file as it is now), the keys it
 // changed kept.

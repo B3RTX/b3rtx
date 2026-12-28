@@ -44,6 +44,7 @@
 #include "b3report/thread_name.h"   // split2p
 #include "b3report/uncaught.h"      // musicexit
 #include "b3port/user_dir.h"         // extrastart: the user's pc_settings.ini
+#include "pcsettings.h"
 #include "b3settings/settings_path.h"  // extrastart: the renderer's rule
 #include "view.h"                   // extrastart: extra_cars_now (CUSTOM / BETA of an older install)
 #include "../../tools/native/extra_series.h"   // extrastart: ExtraCar
@@ -238,7 +239,7 @@ const b3settings::Settings& early_settings() {
             for (const b3native::ExtraCar& c : b3replay::extra_cars_now().cars) (c.series == b3native::kBetaSeries ? beta : custom) = true;
             b3settings::resolve_extra_cars(s, custom, beta);
         }
-        g_early = s;
+        g_early = b3replay::settings_in_effect(std::move(s));
     }
     g_early_ready.store(true, std::memory_order_release);
     return g_early;

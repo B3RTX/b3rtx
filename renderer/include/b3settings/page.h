@@ -111,6 +111,7 @@ struct Env {
     // settingsui: the launcher's Settings page (its own pages hold the controls, the music folder and the HD pack: a row
     // that opens that page stands in for their rows, kActionOpen* below)
     bool launcher = false;
+    bool remix = false;                // a build drawn by RTX Remix: the rows remix_settings holds are left out
     bool graphics_api = false;         // d3d12: the GRAPHICS API row (Windows: Vulkan / Direct3D 12)
     // remap1 (src/native/input_bindings.h): the CONTROLS section, filled by a host that remaps (native_play's page).
     // The host makes the texts; the rows' edits (ids below) are the host's to act on (apply_edit leaves them).

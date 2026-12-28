@@ -8,6 +8,10 @@ namespace b3replay {
 
 class View;
 
+// The settings a build drawn by RTX Remix works with (b3settings::remix_settings); any other build: as given. Used wherever
+// settings come in: the file at the start, the game's records, the page after a save took the file's values in.
+b3settings::Settings settings_in_effect(b3settings::Settings s);
+
 // The view-level rows (effects, post, HUD layout, car detail, damage, camera). The window / device / loop rows (MSAA,
 // filter, VSync, fullscreen, frame cap, interpolation, road shine, FPS counter) are applied by the caller.
 void apply_view(View& v, const b3settings::Settings& s);

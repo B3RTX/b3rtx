@@ -14,6 +14,15 @@ struct Entry { const char* en; const char* text; };
 struct Table { const char* code; const Entry* entries; std::size_t count; };
 
 inline constexpr Entry kFR[] = {   // French
+    // MOTION BLUR and SPEED BLUR
+    {"All blur: at speed, while boosting and in crashes.", "Tout le flou : à grande vitesse, pendant le boost et dans les accidents."},
+    {"Off also turns SPEED BLUR off.", "Désactivé coupe aussi FLOU DE VITESSE."},
+    {"Does nothing now: MOTION BLUR above is off.", "Sans effet pour l'instant : FLOU DE MOUVEMENT ci-dessus est désactivé."},
+    // Env::remix
+    {"RTX Remix draws the picture.", "RTX Remix dessine l'image."},
+    {"Press ALT + X for its own menu, with the picture quality, DLSS and VSYNC.", "Appuyez sur ALT + X pour ouvrir son menu, avec la qualité d'image, le DLSS et la VSYNC."},
+    {"RTX REMIX", "RTX REMIX"},
+    {"ALT + X", "ALT + X"},
     // getmods: the GET MODS page
     {"A mod is being downloaded and installed: wait for it to finish (or cancel it).", "Un mod est en cours de téléchargement et d'installation : attendez la fin (ou annulez)."},
     {"Get Mods", "Obtenir des mods"},
@@ -2494,6 +2503,15 @@ inline constexpr Entry kFR[] = {   // French
 };
 
 inline constexpr Entry kGE[] = {   // German
+    // MOTION BLUR and SPEED BLUR
+    {"All blur: at speed, while boosting and in crashes.", "Die gesamte Unschärfe: bei hohem Tempo, beim Boosten und bei Unfällen."},
+    {"Off also turns SPEED BLUR off.", "Aus schaltet auch TEMPO-UNSCHÄRFE aus."},
+    {"Does nothing now: MOTION BLUR above is off.", "Wirkt gerade nicht: BEWEGUNGSUNSCHÄRFE oben ist aus."},
+    // Env::remix
+    {"RTX Remix draws the picture.", "RTX Remix zeichnet das Bild."},
+    {"Press ALT + X for its own menu, with the picture quality, DLSS and VSYNC.", "ALT + X öffnet sein eigenes Menü mit Bildqualität, DLSS und VSYNC."},
+    {"RTX REMIX", "RTX REMIX"},
+    {"ALT + X", "ALT + X"},
     // getmods: the GET MODS page
     {"A mod is being downloaded and installed: wait for it to finish (or cancel it).", "Ein Mod wird heruntergeladen und installiert: Warten Sie, bis er fertig ist (oder brechen Sie ab)."},
     {"Get Mods", "Mods holen"},
@@ -4974,6 +4992,15 @@ inline constexpr Entry kGE[] = {   // German
 };
 
 inline constexpr Entry kIT[] = {   // Italian
+    // MOTION BLUR and SPEED BLUR
+    {"All blur: at speed, while boosting and in crashes.", "Tutta la sfocatura: ad alta velocità, durante il boost e negli incidenti."},
+    {"Off also turns SPEED BLUR off.", "Disattivandola si disattiva anche SFOCATURA VELOCITÀ."},
+    {"Does nothing now: MOTION BLUR above is off.", "Al momento non ha effetto: SFOCATURA DI MOVIMENTO qui sopra è disattivato."},
+    // Env::remix
+    {"RTX Remix draws the picture.", "RTX Remix disegna l'immagine."},
+    {"Press ALT + X for its own menu, with the picture quality, DLSS and VSYNC.", "Premi ALT + X per aprire il suo menu, con qualità dell'immagine, DLSS e VSYNC."},
+    {"RTX REMIX", "RTX REMIX"},
+    {"ALT + X", "ALT + X"},
     // getmods: the GET MODS page
     {"A mod is being downloaded and installed: wait for it to finish (or cancel it).", "Una mod è in download e installazione: attendi che finisca (o annulla)."},
     {"Get Mods", "Scarica mod"},
@@ -7454,6 +7481,15 @@ inline constexpr Entry kIT[] = {   // Italian
 };
 
 inline constexpr Entry kSP[] = {   // Spanish
+    // MOTION BLUR and SPEED BLUR
+    {"All blur: at speed, while boosting and in crashes.", "Todo el desenfoque: a gran velocidad, con el turbo y en los choques."},
+    {"Off also turns SPEED BLUR off.", "Al desactivarlo también se desactiva DESENFOQUE DE VELOCIDAD."},
+    {"Does nothing now: MOTION BLUR above is off.", "Ahora no hace nada: DESENFOQUE DE MOVIMIENTO, arriba, está desactivado."},
+    // Env::remix
+    {"RTX Remix draws the picture.", "RTX Remix dibuja la imagen."},
+    {"Press ALT + X for its own menu, with the picture quality, DLSS and VSYNC.", "Pulsa ALT + X para abrir su propio menú, con la calidad de imagen, DLSS y VSYNC."},
+    {"RTX REMIX", "RTX REMIX"},
+    {"ALT + X", "ALT + X"},
     // getmods: the GET MODS page
     {"A mod is being downloaded and installed: wait for it to finish (or cancel it).", "Se está descargando e instalando un mod: espera a que termine (o cancélalo)."},
     {"Get Mods", "Conseguir mods"},
@@ -9934,6 +9970,15 @@ inline constexpr Entry kSP[] = {   // Spanish
 };
 
 inline constexpr Entry kDU[] = {   // Dutch
+    // MOTION BLUR and SPEED BLUR
+    {"All blur: at speed, while boosting and in crashes.", "Alle onscherpte: op snelheid, tijdens het boosten en bij crashes."},
+    {"Off also turns SPEED BLUR off.", "Uit schakelt ook SNELHEIDSVERVAGING uit."},
+    {"Does nothing now: MOTION BLUR above is off.", "Doet nu niets: BEWEGINGSONSCHERPTE hierboven staat uit."},
+    // Env::remix
+    {"RTX Remix draws the picture.", "RTX Remix tekent het beeld."},
+    {"Press ALT + X for its own menu, with the picture quality, DLSS and VSYNC.", "Druk op ALT + X voor zijn eigen menu, met beeldkwaliteit, DLSS en VSYNC."},
+    {"RTX REMIX", "RTX REMIX"},
+    {"ALT + X", "ALT + X"},
     // getmods: the GET MODS page
     {"A mod is being downloaded and installed: wait for it to finish (or cancel it).", "Er wordt een mod gedownload en geïnstalleerd: wacht tot dat klaar is (of annuleer het)."},
     {"Get Mods", "Mods ophalen"},
@@ -12414,6 +12459,15 @@ inline constexpr Entry kDU[] = {   // Dutch
 };
 
 inline constexpr Entry kSW[] = {   // Swedish
+    // MOTION BLUR and SPEED BLUR
+    {"All blur: at speed, while boosting and in crashes.", "All oskärpa: i hög fart, vid boost och i krascher."},
+    {"Off also turns SPEED BLUR off.", "Av stänger också av FARTOSKÄRPA."},
+    {"Does nothing now: MOTION BLUR above is off.", "Gör inget just nu: RÖRELSEOSKÄRPA ovan är av."},
+    // Env::remix
+    {"RTX Remix draws the picture.", "RTX Remix ritar bilden."},
+    {"Press ALT + X for its own menu, with the picture quality, DLSS and VSYNC.", "Tryck på ALT + X för dess egen meny, med bildkvalitet, DLSS och VSYNC."},
+    {"RTX REMIX", "RTX REMIX"},
+    {"ALT + X", "ALT + X"},
     // getmods: the GET MODS page
     {"A mod is being downloaded and installed: wait for it to finish (or cancel it).", "En mod laddas ned och installeras: vänta tills den är klar (eller avbryt)."},
     {"Get Mods", "Hämta mods"},

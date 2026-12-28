@@ -16,9 +16,15 @@ Windows only (Remix runtimes are Windows DLLs; on Linux the Windows build runs u
    the folder of `native_play.exe` and `b3render.dll`, with an `rtx.conf` (an example: `docs/remix-backend.rtx.conf`).
 3. Copy `docs/colorgrade/Burnout3.conf` to `rtx-remix/colorgrade/` and `docs/weather/B3Rain.conf` and
    `docs/weather/B3Night.conf` to `rtx-remix/weather/` (the rain races' and the night races' sky) in that folder.
-4. Start the game with `B3_RENDERER=remix`. Under Proton/Wine also set `WINEDLLOVERRIDES=d3d9=n,b`.
+4. Start the game. Under Proton/Wine also set `WINEDLLOVERRIDES=d3d9=n,b`.
 
-When the runtime does not load or start, the log says why and the SDL GPU renderer draws the window as before.
+A b3render.dll built this way draws every window with Remix, however the game was started (`B3_RENDERER` is not read any
+more). When the runtime does not load or start, a message box and the log say why, and no other renderer takes over.
+
+PC SETTINGS leaves out the rows that Remix's picture does not have or that would damage it (the graphics API, the quality
+preset, anti-aliasing, render scale, HD packs, draw distance, mirror mode, the raster shadows and reflections and so on);
+GRAPHICS starts with a row that names Remix's own menu (ALT + X). Those settings are held at their defaults
+(`b3settings::remix_settings`), also in safe mode and when another program wrote them; the player's file keeps its values.
 
 The `[b3remix]` lines in the log: the API version, the options in effect, the first camera and sun, each texture sent
 (`texture 0x<key> <w>x<h> <raster name>`: the key a mod's material names), each material (`material 0x<key> <asset
@@ -60,9 +66,8 @@ screenshots, the car pages' pictures, photo mode's shots: these show the SDL ren
 
 | Variable | Default | Effect |
 |---|---|---|
-| `B3_RENDERER` | (unset) | `remix`: this backend for the window |
 | `B3_REMIX_DLL` | `d3d9.dll` beside b3render.dll | the runtime to load |
-| `B3_REMIX_HUD` | 0 | 1: the 2D stage as a screen overlay (see above) |
+| `B3_REMIX_HUD` | 1 | 0: without the 2D stage; 1: the 2D stage as a screen overlay (see above) |
 | F4 (key, no variable) | new | switches between the mod with the remodelled cars and the game's own models and textures (`rtx.enableReplacementAssets` and the cars of `B3_REMIX_CARS`); the standing draws are described again |
 | `B3_REMIX_HUD_PATH` | new | `old` or `new`: how the 2D stage is read back |
 | `B3_REMIX_HUD_CYCLE` | (none) | tests: seconds per window; the HUD cycles off / old / new in turn from the first frame with a HUD over a 3D scene, each window logged at its end ("HUD window N (mode) ends at <local time>": frames, fps, frame ms mean and p95, the HUD's CPU ms per frame by step, composed and unchanged frames, mean lag) |

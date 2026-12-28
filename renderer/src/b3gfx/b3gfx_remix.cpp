@@ -1,5 +1,5 @@
 // b3gfx Remix backend (docs/remix-backend.md): the window's 3D picture path traced by an RTX Remix runtime (Remix Plus)
-// through the Remix API, with no D3D9 device of the game's. Selected with B3_RENDERER=remix on Windows builds made
+// through the Remix API, with no D3D9 device of the game's. It draws every window of Windows builds made
 // with B3GFX_REMIX (tools/native/build_win_cross.py --remix); the SDL GPU renderer stays the default.
 //
 // How it works: RemixDevice wraps an ordinary SdlDevice created without a window (`inner_`). Every resource call goes to
@@ -12,8 +12,8 @@
 // gives one, is its asset name), one per-frame instance per DrawItem with its own model matrix. Remix presents into the
 // game's window.
 //
-// What is not sent yet (counted in the [b3remix] stats line): the 2D stage (HUD, menus; B3_REMIX_HUD=1 composites it
-// over Remix's picture with DrawScreenOverlay, see draw_hud), the sky dome (Remix's own sky), line meshes (track type 3),
+// The 2D stage (HUD, menus) goes over Remix's picture with DrawScreenOverlay (draw_hud; B3_REMIX_HUD=0: left out).
+// What is not sent yet (counted in the [b3remix] stats line): the sky dome (Remix's own sky), line meshes (track type 3),
 // effects and particles, the night mode's light passes, and draws from buffers the game rewrites every frame. Cars are
 // damaged on the CPU (car.vert's zone blend; B3_REMIX_DAMAGE=0: undamaged). See docs/remix-backend.md for the list and the options.
 //
@@ -275,7 +275,7 @@ public:
             static_.start(a);
         }
         logf("standing draws: %s", !static_.able() ? "sent every frame (the runtime cannot keep them)" : !retained_ ? "sent every frame (B3_REMIX_RETAINED=0)" : "registered once");
-        hud_ = env_on("B3_REMIX_HUD", false);
+        hud_ = env_on("B3_REMIX_HUD", true);
         if (const char* hp = env("B3_REMIX_HUD_PATH")) hud_path_ = std::strcmp(hp, "old") == 0 ? kHudOld : kHudNew;
         hud_cycle_s_ = std::max(0.0f, env_f("B3_REMIX_HUD_CYCLE", 0.0f));
         if (const char* hd = env("B3_REMIX_HUD_DUMP")) hud_dump_dir_ = hd;
@@ -4827,11 +4827,6 @@ private:
 };
 
 }  // namespace
-
-bool remix_requested() {
-    const char* r = env("B3_RENDERER");
-    return r && (std::strcmp(r, "remix") == 0 || std::strcmp(r, "REMIX") == 0);
-}
 
 std::unique_ptr<Device> create_remix_device(SDL_Window* window, std::unique_ptr<Device> inner, std::string* err) {
     auto d = std::make_unique<RemixDevice>(window, std::move(inner));

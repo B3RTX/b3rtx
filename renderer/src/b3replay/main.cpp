@@ -2721,6 +2721,7 @@ int b3replay_main(int argc, char** argv) {
             }
             else if (d.now.unclean) std::printf("[b3settings] the last run did not end cleanly (%d in a row)\n", d.now.unclean);
         }
+        s = b3replay::settings_in_effect(std::move(s));   // (after safe mode, whose low settings Remix must not get)
         Args& a = r.args;
         if (s.extra_custom_cars < 0 || s.extra_beta_cars < 0) {   // extras: an older install's CUSTOM / BETA series, by their folders
             bool custom = false, beta = false;

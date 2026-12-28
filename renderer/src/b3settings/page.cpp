@@ -72,6 +72,7 @@ enum : std::uint32_t {
     kRowLampShadows = 378,       // nightshadow (LAMP SHADOWS; GRAPHICS > LIGHTING after PROP SHADOWS, with EXPERIMENTAL NIGHT)
     kRowHeadlightBeams = 379,    // headbeam (HEADLIGHT BEAMS; after LAMP SHADOWS, with EXPERIMENTAL NIGHT)
     kRowLampHaze = 386,          // lamphaze (LAMP HAZE; after HEADLIGHT BEAMS, with EXPERIMENTAL NIGHT; 380-382 are page.h's actions)
+    kRowRemix = 760,          // Env::remix (GRAPHICS, first: where Remix's own settings are)
     kRowWeather = 650,        // weather (WEATHER; GRAPHICS > LIGHTING, after TUNNEL LIGHTS; 650-659 are weather's)
     kRowRainVolume = 651,     // weather (RAIN VOLUME: AUDIO, held back with WEATHER)
     kRowAdaptiveTriggers = 190, kRowAdaptiveStrength,   // pad1 (DualSense adaptive triggers; CONTROLS > FEEDBACK)
@@ -385,6 +386,31 @@ Row portable_row(const Env::Portable& p, bool launcher) {
         r.description += " " + p.disabled;
     }
     return r;
+}
+
+// Env::remix: the rows of the settings remix_settings (settings.cpp) holds, and VSYNC and the preset over them
+bool not_with_remix(std::uint32_t id) {
+    static constexpr std::uint32_t kRows[] = {
+        kRowPreset, kRowVsync, kRowSplitLayout, kRowLatency, kRowLead, kRowFlight, kRowMsaa, kRowFilter, kRowPs2TextureLod,
+        kRowRenderScale, kRowUpscaling, kRowDither, kRowPs2Output, kRowGraphicsApi, kRowHd, kRowXboxTextures, kRowHdMemory,
+        kActionOpenHdPage, kActionChooseHdPack, kActionClearHdPack, kRowWholeTrack, kRowShadows, kRowSpecular, kRowRoadReflections,
+        kRowCoronas, kRowSurfaceDetail, kRowSunShadows, kRowPropShadows, kRowLampShadows, kRowHeadlightBeams, kRowLampHaze,
+        kRowTunnelLights, kRowPost, kRowCarReflect, kRowReflectDistance, kRowReflectDetail, kRowReflectUpdate, kRowReflectResolution,
+        kRowPs2ReflectionMap, kRowMirrorMode};
+    return std::find(std::begin(kRows), std::end(kRows), id) != std::end(kRows);
+}
+
+// Takes those rows out, then the sections left without a row; GRAPHICS starts with where Remix's own settings are
+void leave_out_for_remix(Content& c) {
+    for (Tab& t : c.tabs) {
+        std::erase_if(t.rows, [](const Row& r) { return r.kind != RowKind::kSection && not_with_remix(r.id); });
+        for (std::size_t k = t.rows.size(); k-- > 0;)
+            if (t.rows[k].kind == RowKind::kSection && (k + 1 == t.rows.size() || t.rows[k + 1].kind == RowKind::kSection))
+                t.rows.erase(t.rows.begin() + std::ptrdiff_t(k));
+        if (t.label == "GRAPHICS")
+            t.rows.insert(t.rows.begin(), note(kRowRemix, "RTX REMIX", "ALT + X",
+                "RTX Remix draws the picture. Press ALT + X for its own menu, with the picture quality, DLSS and VSYNC."));
+    }
 }
 
 Content build_content(const Settings& s, const Env& env) {
@@ -1258,6 +1284,7 @@ Content build_content(const Settings& s, const Env& env) {
         c.tabs.push_back(std::move(t));
     }
     for (const Tab& t : env.extra_tabs) c.tabs.push_back(t);   // tune4: the host's tabs (DEVELOPER)
+    if (env.remix) leave_out_for_remix(c);
     return c;
 }
 

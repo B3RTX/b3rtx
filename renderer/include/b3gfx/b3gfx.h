@@ -19,6 +19,14 @@ struct SDL_Window;
 
 namespace b3gfx {
 
+// A build whose windows are drawn by RTX Remix only (docs/remix-backend.md)
+#if defined(_WIN32) && defined(B3GFX_REMIX)
+inline constexpr bool kRemixOnly = true;
+#else
+inline constexpr bool kRemixOnly = false;
+#endif
+
+
 // Must match b3asset::Vertex (static_assert in the viewer): pos, normal, uv, RGBA8, two u16 (ignored here).
 struct Vertex {
     float pos[3];

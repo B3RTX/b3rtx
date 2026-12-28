@@ -6031,21 +6031,23 @@ std::unique_ptr<Device> create_headless(const Options& opt, std::string* err, SD
 // (an old Vulkan driver that makes a device but fails after it is the case D3D12 is there for); a failed one is
 // destroyed (its window claim released) before the next. Each fallback logged.
 #if defined(_WIN32) && defined(B3GFX_REMIX)
-// remix (docs/remix-backend.md, src/b3gfx/b3gfx_remix.cpp): B3_RENDERER=remix
-bool remix_requested();
+// remix (docs/remix-backend.md, src/b3gfx/b3gfx_remix.cpp)
 std::unique_ptr<Device> create_remix_device(SDL_Window* window, std::unique_ptr<Device> inner, std::string* err);
 #endif
 
 std::unique_ptr<Device> Device::create(SDL_Window* window, const Options& opt, std::string* err) {
 #if defined(_WIN32) && defined(B3GFX_REMIX)
-    // remix: the window's frames path traced by the Remix runtime; an SDL GPU device without a window beside it for the
-    // offscreen paths. When Remix does not start, the window gets the SDL GPU renderer as before (logged).
-    if (window && remix_requested()) {
+    // remix: a window the player sees is always path traced by the Remix runtime, with an SDL GPU device without a window
+    // beside it for the 2D stage and the offscreen pictures. There is no fallback to another renderer: when Remix does not
+    // start, the caller gets the reason. (A hidden window is create_headless's: it only carries an offscreen device.)
+    if (window && !(SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN)) {
         std::string why;
         if (auto inner = Device::create(nullptr, opt, &why)) {
             if (auto d = create_remix_device(window, std::move(inner), &why)) return d;
         }
-        SDL_Log("b3gfx: the Remix renderer did not start (%s): the SDL GPU renderer draws the window", why.c_str());
+        SDL_Log("b3gfx: the Remix renderer did not start: %s", why.c_str());
+        if (err) *err = why;
+        return nullptr;
     }
 #endif
     const std::vector<std::string> tries = driver_attempts(opt.driver, windows_build());

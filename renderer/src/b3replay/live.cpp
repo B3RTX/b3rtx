@@ -2591,7 +2591,18 @@ int run_live_window(const LiveOptions& o) {
     opt.frames_soft = fif_auto && !(std::getenv("B3_FIF_SOFT") && std::getenv("B3_FIF_SOFT")[0] == '0');
     std::string err;
     auto dev = b3gfx::Device::create(win, opt, &err);
-    if (!dev) { std::fprintf(stderr, "b3gfx: %s\n", err.c_str()); return 1; }
+    if (!dev) {
+        std::fprintf(stderr, "b3gfx: %s\n", err.c_str());
+        if (b3gfx::kRemixOnly) {   // no other renderer takes over: the player is told why there is no picture
+            const std::string text = "RTX Remix could not start, so the game cannot be shown.\n\n"
+                                     "What you can try:\n"
+                                     "- Install the newest driver for your graphics card. The card must support ray tracing.\n"
+                                     "- Run the B3 RTX installer again, in case a file is missing. Antivirus programs sometimes remove d3d9.dll.\n\n"
+                                     "Details: " + err;
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "B3 RTX", text.c_str(), win);
+        }
+        return 1;
+    }
     b3asset::set_hd_compressed(dev->supports_bc());   // hdgpu: HD replacements stay BC on the GPU
     hd_memory_mode(*dev, o.settings ? &*o.settings : nullptr);   // texpack: HD TEXTURE MEMORY
     std::printf("[b3live] window: feed %s, driver %s, MSAA %dx, present %s, %d frames in flight%s, latency %s\n", o.name.c_str(), dev->driver_name(),
@@ -2943,7 +2954,7 @@ int run_live_window(const LiveOptions& o) {
             if (hs && hs->serial != settings_serial) {
                 settings_serial = hs->serial;
                 std::vector<std::string> warn;
-                const b3settings::Settings s = b3settings::from_ini(hs->text, &warn);
+                const b3settings::Settings s = settings_in_effect(b3settings::from_ini(hs->text, &warn));
                 apply_settings(s);
                 std::printf("[b3settings] record %u: preset %s, fov %d, msaa %d (now %d)%s\n", hs->serial,
                             b3settings::preset_name(b3settings::matching_preset(s)), s.fov, s.msaa, dev->msaa(), warn.empty() ? "" : " (warnings)");
