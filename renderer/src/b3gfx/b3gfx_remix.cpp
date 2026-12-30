@@ -55,6 +55,7 @@
 #include "b3gfx_remix_showroom.h"
 #include "extra_loading.h"
 #include "b3gfx_remix_cars.h"
+#include "b3gfx_remix_particles.h"
 #include "b3gfx_remix_tracks.h"
 #include "b3gfx_remix_fx.h"
 #include "b3gfx_remix_static.h"
@@ -143,6 +144,35 @@ inline std::uint32_t to_linear(std::uint32_t b) {
 // __grade.tint is a matrix on the linear picture, rtx_color_grade_math.h).
 inline void gs_hue_to_linear(const float* in, float* out) {
     for (int k = 0; k < 3; ++k) out[k] = std::pow(std::max(in[k], 0.0f), 2.2f);
+}
+
+// Why Windows cannot load the runtime's d3d9.dll: its own error number, and by name every file d3d9.dll needs that cannot be loaded
+inline std::string why_not_loaded(const std::wstring& path) {
+    const auto load = [](const std::wstring& file) -> DWORD {
+        SetLastError(0);
+        HMODULE m = LoadLibraryExW(file.c_str(), nullptr, file.find(L'\\') != std::wstring::npos ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
+        const DWORD e = GetLastError();
+        if (m) FreeLibrary(m);
+        return m ? 0 : e ? e : 1;
+    };
+    const DWORD own = load(path);
+    std::string text = "\nWindows error " + std::to_string(own) + " for d3d9.dll";
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return text + ": the file is not there";
+    HMODULE m = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    if (!m) return text;
+    const auto* base = reinterpret_cast<const std::uint8_t*>(m);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    std::string missing;
+    if (dir.VirtualAddress)
+        for (const auto* d = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); d->Name; ++d) {
+            const std::string name = reinterpret_cast<const char*>(base + d->Name);
+            const std::wstring wide(name.begin(), name.end()), beside = path.substr(0, path.find_last_of(L"\\/") + 1) + wide;
+            const DWORD e = load(GetFileAttributesW(beside.c_str()) != INVALID_FILE_ATTRIBUTES ? beside : wide);
+            if (e) missing += (missing.empty() ? "" : ", ") + name + " (" + std::to_string(e) + ")";
+        }
+    FreeLibrary(m);
+    return missing.empty() ? text : text + "\nCannot be loaded: " + missing;
 }
 
 struct RangeKey {
@@ -239,7 +269,7 @@ public:
         std::uint64_t version = 0;
         remixapi_ErrorCode e = remixapi_lib_loadRemixDllAndInitializeMinVersion(path.c_str(), REMIXAPI_VERSION_BASELINE, &remix_, &dll_, &version);
         if (e != REMIXAPI_ERROR_CODE_SUCCESS) {
-            if (err) *err = "the Remix runtime did not load (error " + std::to_string(int(e)) + "): is the Remix runtime's d3d9.dll next to b3render.dll?";
+            if (err) *err = "the Remix runtime did not load (error " + std::to_string(int(e)) + ")" + (e == REMIXAPI_ERROR_CODE_LOAD_LIBRARY_FAILURE ? why_not_loaded(path) : std::string());
             return false;
         }
         logf("Remix API %u.%u.%u", unsigned(REMIXAPI_VERSION_GET_MAJOR(version)), unsigned(REMIXAPI_VERSION_GET_MINOR(version)),
@@ -312,6 +342,10 @@ public:
         decal_lift_ = env_f("B3_REMIX_DECAL_LIFT", 0.01f);
         smooth_ = env_on("B3_REMIX_SMOOTH_NORMALS", true);
         flame_ = std::max(0.0f, env_f("B3_REMIX_FLAME", 1.0f));
+        sparks_ = std::max(0.0f, env_f("B3_REMIX_SPARKS", 1.0f));
+        puffs_ = std::max(0.0f, env_f("B3_REMIX_PARTICLES", 1.0f));
+        if (auto version = reinterpret_cast<PFN_remixapi_GetSkyLitParticleMaterialVersion>(reinterpret_cast<void*>(GetProcAddress(dll_, "remixapi_GetSkyLitParticleMaterialVersion"))))
+            sky_lit_ = version() >= 1;
         cutout_mips_ = env_on("B3_REMIX_CUTOUT_MIPS", true);
         route_light_ = env_on("B3_REMIX_ROUTE_LIGHT", true);
         tint_strength_ = env_f("B3_REMIX_TINT_STRENGTH", 0.3f);
@@ -506,7 +540,7 @@ public:
             t.hash = nonzero(fnv(t.pixels.data(), std::size_t(t.w) * std::size_t(t.h) * 4, h));
             tracks_.picture(t.hash);
             const bool other_track = tracks_.take_changed();
-            if (other_track) keep_unused(false);
+            if (other_track && std::exchange(had_track_, true)) keep_unused(false);   // (the first one has nothing to let go)
             if (other_track && loading_mods_) {
                 extra_.begin(SDL_GetTicks());
                 extra_loading().store(true, std::memory_order_release);
@@ -540,7 +574,8 @@ public:
         if (id != kNone) { TexEntry& t = texs_[id]; t.dynamic = true; t.w = w; t.h = h; ++tex_updates_[id]; }
     }
     // The runtime keeps textures and geometry that are only out of view (rtx.memory.keepOutOfView in rtx.conf). Those of the last
-    // track never come back into view: at a change of track the keeping is off until the new one is on screen, and they go.
+    // track never come back into view: at a change of track the keeping is off while the loading screen is up, and they go. It is on
+    // again before the race shows: the switch makes Remix build everything hidden anew, in one frame.
     void keep_unused(bool on) {
         if (!remix_.SetConfigVariable || on == keeps_unused_) return;
         keeps_unused_ = on;
@@ -1012,6 +1047,41 @@ private:
         return out;
     }
 
+    // The cracks alone of the game's picture of a cracked or broken window: its light texels, the rest cut away
+    std::uint64_t shattered_texture(TextureId id) {
+        const auto it = texs_.find(id);
+        if (it == texs_.end() || it->second.failed || it->second.dynamic || it->second.pixels.empty()) return 0;
+        const TexEntry& src = it->second;
+        const std::uint64_t h = nonzero(fnv("shattered", 9, src.hash));
+        if (remix_textures_.count(h)) return h;
+        FxPicture g;
+        g.w = src.w;
+        g.h = src.h;
+        const std::size_t n = std::size_t(src.w) * std::size_t(src.h);
+        g.pixels.resize(n * 4);
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint8_t* p = &src.pixels[i * 4];
+            std::copy_n(p, 3, &g.pixels[i * 4]);
+            g.pixels[i * 4 + 3] = p[3] < 16 ? 0 : std::uint8_t(std::clamp((float(p[0] + p[1] + p[2]) / 3 - 110.0f) * 2.6f, 0.0f, 255.0f));
+        }
+        fx_smaller_sizes(g);
+        keep_coverage(g);
+        remixapi_TextureInfo ti = {};
+        ti.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_INFO;
+        ti.hash = h;
+        ti.width = std::uint32_t(g.w);
+        ti.height = std::uint32_t(g.h);
+        ti.depth = 1;
+        ti.mipLevels = std::uint32_t(g.levels);
+        ti.format = REMIXAPI_FORMAT_R8G8B8A8_SRGB;
+        ti.data = g.pixels.data();
+        ti.dataSize = g.pixels.size();
+        remixapi_TextureHandle handle = nullptr;
+        if (remix_.CreateTexture(&ti, &handle) != REMIXAPI_ERROR_CODE_SUCCESS) return 0;
+        remix_textures_[h] = handle;
+        return h;
+    }
+
     // A lamp's emissive texture (a DrawItem::day_glow draw: the game's lamp textures, by name): the texture's colour
     // where it glows, black elsewhere. With DrawItem::glow_mask the texture's alpha is the glow mask (the lamp's lit
     // part, painted for the Xbox renderer); without it the bright texels glow (the brightest channel from 0.55 to 0.8).
@@ -1413,8 +1483,8 @@ private:
     // colour is the texture's hue darkened as the game's vertex colours darken it (B3_REMIX_WATER);
     // kRain: the falling rain's streaks (an emissive-free additive particle)
     // kPane: the solid reflection layer behind a building's see-through windows: dark, smooth glass (B3_REMIX_PANES)
-    enum class MatKind : std::uint8_t { kOpaque, kGlass, kPaint, kRubber, kFoliage, kGlow, kGlowMask, kWet, kWater, kRain, kSign, kSignRain, kSignNight, kWindow, kShop, kSea, kChassis, kPane };
-    static constexpr const char* kKindSuffix[] = {"", "#glass", "#paint", "#rubber", "#foliage", "#glow", "#glow", "#wet", "#water", "#rain", "#sign", "#sign", "#sign", "#windows", "#shop", "#sea", "#chassis", "#pane"};
+    enum class MatKind : std::uint8_t { kOpaque, kGlass, kPaint, kRubber, kFoliage, kGlow, kGlowMask, kWet, kWater, kRain, kSign, kSignRain, kSignNight, kWindow, kShop, kSea, kChassis, kPane, kBroken };
+    static constexpr const char* kKindSuffix[] = {"", "#glass", "#paint", "#rubber", "#foliage", "#glow", "#glow", "#wet", "#water", "#rain", "#sign", "#sign", "#sign", "#windows", "#shop", "#sea", "#chassis", "#pane", "#broken"};
     static bool translucent(MatKind k) { return k == MatKind::kGlass || k == MatKind::kWater; }
     // a material that keeps the draw unblended (the translucent ones, and the sea: an opaque deep-water surface)
     static bool unblended(MatKind k) { return translucent(k) || k == MatKind::kSea; }
@@ -1521,18 +1591,20 @@ private:
         // pale underbody texels were a bright beige slab (remix-62-asia)
         if (th && kind == MatKind::kChassis && chassis_albedo_ < 1.0f)
             if (const std::uint64_t ch = glow_texture(tex, false, true, chassis_albedo_)) th = ch;
+        if (th && kind == MatKind::kBroken)
+            if (const std::uint64_t bh = shattered_texture(tex)) th = bh;
         const std::uint8_t k = std::uint8_t(kind);
         key = nonzero(fnv(&k, 1, key));
         const auto it = materials_.find(key);
         if (it != materials_.end()) return it->second;
         wchar_t albedo[24] = {};
         if (th) std::swprintf(albedo, 24, L"0x%016llX", static_cast<unsigned long long>(th));
-        remixapi_MaterialInfoOpaqueEXT opaque = {};
+        remixapi_MaterialInfoOpaqueEXT opaque = opaque_info();
         opaque.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
         opaque.albedoConstant = {1.0f, 1.0f, 1.0f};
         opaque.opacityConstant = 1.0f;
         if (kind == MatKind::kPane) opaque.albedoConstant = {0.12f, 0.12f, 0.12f};
-        opaque.roughnessConstant = kind == MatKind::kPane ? 0.08f : kind == MatKind::kPaint ? 0.35f : kind == MatKind::kRubber ? 0.85f : kind == MatKind::kFoliage ? 1.0f
+        opaque.roughnessConstant = kind == MatKind::kPane ? 0.08f : kind == MatKind::kBroken ? 0.25f : kind == MatKind::kPaint ? 0.35f : kind == MatKind::kRubber ? 0.85f : kind == MatKind::kFoliage ? 1.0f
                                    : kind == MatKind::kWet ? wet_roughness_ : kind == MatKind::kSea ? sea_roughness_ : kind == MatKind::kChassis ? 0.75f
                                    : kind == MatKind::kOpaque && showroom_on_ && garage_floor(tex) ? showroom_floor_ : 0.7f;   // the garage's polished floor
         opaque.metallicConstant = 0.0f;
@@ -1932,7 +2004,7 @@ private:
         ak.sType = REMIXAPI_STRUCT_TYPE_ASSET_KEY_EXT;
         ak.key = kClothMaterial;
         ak.assetName = "textures/flag#cloth";
-        remixapi_MaterialInfoOpaqueEXT opaque = {};
+        remixapi_MaterialInfoOpaqueEXT opaque = opaque_info();
         opaque.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
         opaque.pNext = &ak;
         opaque.albedoConstant = {0.45f, 0.45f, 0.45f};
@@ -2260,7 +2332,7 @@ private:
         d.model = it.model;
         if (damage_ && c.zones > 0 && !zones_identity(c)) { d.zones = c.zone; d.zone_count = c.zones; }
         const unsigned cond = night_ ? 2u : rain_ ? 1u : 0u;
-        if (c.lamp && !c.glass && c.lamp_level > 0.0f && car_lamp_[cond] > 0.0f) {
+        if (c.lamp && !c.glass_entry && c.lamp_level > 0.0f && car_lamp_[cond] > 0.0f) {
             d.lamp = car_lamp_[cond] * std::min(c.lamp_level, 1.0f);
             std::array<float, 6> wb;
             if (world_box(it, wb)) lamp_boxes_.push_back(wb);
@@ -2270,6 +2342,10 @@ private:
         if (textured && c.paint_mode && own_paint(c, own)) d.own = &own;
         d.own_paint = textured && !(d.own && cars_.known_colour(d.picture)) ? material(d.own ? painted_picture(it.texture, c, own) : it.texture, true, MatKind::kPaint) : nullptr;
         d.new_bsdf = open_pbr_;
+        d.scratches = scratches_ok_;
+        d.blurred_wheel = c.blurred_wheel;
+        d.glass = glass_ok_ ? c.glass_state : 0;
+        if (c.glass_state == 1 || c.glass_state == 2) ++damaged_panes_[c.glass_state - 1];
         if (!cars_.draw(remix_, d)) return false;
         ++drawn_cars_;
         return true;
@@ -2485,6 +2561,10 @@ private:
     void sun_light(const FrameParams& fp) {
         if (!config_sent_ && remix_.SetConfigVariable) {
             config_sent_ = true;
+            // Smoke: as bright as its opacity calls for (Remix counts the opacity twice by default: overlapping puffs turned nearly black), and
+            // fading over a tenth of the distance before a wall or the road instead of a twentieth. What only adds light loses the up to
+            // 4 times that came with the default; its cap gives most of it back (rtx.conf has 1; at 4 the fire was washed out).
+            send_config("rtx.wboitPhysicalBrightness = True; rtx.particleSoftnessFactor = 0.1; rtx.hostCalibration.emissiveBlendDisplayLevel = 2.5");
             send_config(config_set_);   // B3_REMIX_SET (tests), sent once
         }
         live_config();
@@ -2876,7 +2956,7 @@ private:
         std::snprintf(k, sizeof k, "%.3f %.3f %.3f %.2f", double(p.rgb[0]), double(p.rgb[1]), double(p.rgb[2]), double(p.glow));
         remixapi_MaterialHandle& mat = showroom_mats_[k];
         if (!mat) {
-            remixapi_MaterialInfoOpaqueEXT op = {};
+            remixapi_MaterialInfoOpaqueEXT op = opaque_info();
             op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
             op.albedoConstant = {0.0f, 0.0f, 0.0f};
             op.opacityConstant = 1.0f;
@@ -3207,6 +3287,7 @@ private:
         }
         night_lights(fp, made);
         showroom_lights(fp, made);
+        fire_lights(fp, made);
         // Last frame's lights that were not made again. A light's handle is its hash (the runtime's CreateLight), and a
         // lamp keeps its hash from frame to frame, so destroying every old handle also destroyed the light just made
         // under it: the destroys run at Present. The street lamps (hashed by their place) never lit anything (round 18:
@@ -3365,7 +3446,7 @@ private:
         q |= std::min<std::uint32_t>(0xFFFF, std::uint32_t(intensity * 10.0f + 0.5f)) << 16;   // (the intensity's own materials)
         remixapi_MaterialHandle& mat = signal_mats_[q];
         if (!mat) {
-            remixapi_MaterialInfoOpaqueEXT op = {};
+            remixapi_MaterialInfoOpaqueEXT op = opaque_info();
             op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
             op.albedoConstant = {0.0f, 0.0f, 0.0f};
             op.opacityConstant = 1.0f;
@@ -3402,12 +3483,8 @@ private:
         ++drawn_signals_;
     }
 
-    // The boost flames (FrameParams::flames): at every exhaust a soft tongue of fire along the pipe, turned towards the camera, and two
-    // round glows where the game has its sprites, adding their light to the picture. The game's own colour is almost white: then the
-    // fire is blue-white at the pipe and orange at the tip; a colour from the paint menu tints it. Their light on the road is a point
-    // light (source 5). B3_REMIX_FLAME: their strength (0: none).
-    void flames(const FrameParams& fp) {
-        if (!material_override_ || flame_ <= 0.0f || fp.flames.empty()) return;
+    // the meshes and pictures of the flames, made once
+    bool flame_ready() {
         if (!flame_glow_mesh_) {
             std::vector<remixapi_HardcodedVertex> v(4);
             for (int k = 0; k < 4; ++k) {
@@ -3431,20 +3508,9 @@ private:
             for (int y = 0; y < N; ++y)
                 for (int x = 0; x < N; ++x) {
                     const float u = (float(x) + 0.5f) / N * 2 - 1, w = (float(y) + 0.5f) / N * 2 - 1, q = std::max(0.0f, 1.0f - std::sqrt(u * u + w * w));
-                    px[(std::size_t(y) * N + std::size_t(x)) * 4 + 3] = std::uint8_t(255.0f * q * q * (0.4f + 0.6f * q) + 0.5f);
+                    px[(std::size_t(y) * N + std::size_t(x)) * 4 + 3] = glow_opacity(&px[(std::size_t(y) * N + std::size_t(x)) * 4], q * q * (0.4f + 0.6f * q));
                 }
-            const auto picture = [&](std::uint64_t hash, int w, int h) {
-                remixapi_TextureInfo ti = {};
-                ti.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_INFO;
-                ti.hash = hash;
-                ti.width = std::uint32_t(w); ti.height = std::uint32_t(h);
-                ti.depth = ti.mipLevels = 1;
-                ti.format = REMIXAPI_FORMAT_R8G8B8A8_SRGB;
-                ti.data = px.data();
-                ti.dataSize = px.size();
-                remixapi_TextureHandle handle = nullptr;
-                if (remix_.CreateTexture(&ti, &handle) == REMIXAPI_ERROR_CODE_SUCCESS) remix_textures_[hash] = handle;
-            };
+            const auto picture = [&](std::uint64_t hash, int w, int h) { own_picture(hash, w, h, 1, px); };
             picture(kFlameTexture, N, N);
             // the tongues: four of the fire's own colours, four white ones for a colour of the player's
             constexpr int W = 64, H = 128;
@@ -3465,12 +3531,19 @@ private:
                         const float c = std::clamp(3.0f * (0.85f * t + 0.16f * std::min(d, 1.5f)), 0.0f, 2.999f), m = c - std::floor(c);
                         std::uint8_t* o = &px[(std::size_t(y) * W + std::size_t(x)) * 4];
                         for (int k = 0; k < 3; ++k) o[k] = n < kTongues ? std::uint8_t(255.0f * (kFire[int(c)][k] * (1 - m) + kFire[int(c) + 1][k] * m) + 0.5f) : 255;
-                        o[3] = std::uint8_t(255.0f * std::clamp(body * lick, 0.0f, 1.0f) + 0.5f);
+                        o[3] = glow_opacity(o, std::clamp(body * lick, 0.0f, 1.0f));
                     }
                 picture(kFlameTexture + 1 + std::uint64_t(n), W, H);
             }
         }
-        if (!flame_glow_mesh_ || !flame_core_mesh_) return;
+        return flame_glow_mesh_ && flame_core_mesh_;
+    }
+    // The boost flames (FrameParams::flames): at every exhaust a soft tongue of fire along the pipe, turned towards the camera, and two
+    // round glows where the game has its sprites, adding their light to the picture. The game's own colour is almost white: then the
+    // fire is blue-white at the pipe and orange at the tip; a colour from the paint menu tints it. Their light on the road is a point
+    // light (source 5). B3_REMIX_FLAME: their strength (0: none).
+    void flames(const FrameParams& fp) {
+        if (!material_override_ || flame_ <= 0.0f || fp.flames.empty() || !flame_ready()) return;
         const float day = night_ ? 4.0f : rain_ ? 0.5f : 1.0f;   // (as the cars' lamps: the exposure of the day, the rain and the night)
         std::size_t n = 0;
         for (const FrameParams::Flame& f : fp.flames) {
@@ -3525,7 +3598,7 @@ private:
         if (!mat) {
             wchar_t tex[24] = {};
             std::swprintf(tex, 24, L"0x%016llX", static_cast<unsigned long long>(kFlameTexture + std::uint64_t(picture)));
-            remixapi_MaterialInfoOpaqueEXT op = {};
+            remixapi_MaterialInfoOpaqueEXT op = opaque_info();
             op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
             op.albedoConstant = {1.0f, 1.0f, 1.0f};
             op.opacityConstant = 1.0f;
@@ -3555,8 +3628,9 @@ private:
         mo.material = mat;
         ii.pNext = &mo;
         remixapi_InstanceInfoBlendEXT bl = {};
-        ii.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_PARTICLE;
+        // (no particle to Remix: those fade near a surface, and sparks fly along one)
         bl.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT;
+        alpha = std::min(1.0f, kGlowGain * glow_opacity(rgb, alpha));
         bl.tFactor = std::uint32_t(alpha * 255.0f + 0.5f) << 24 | std::uint32_t(rgb[0] * 255.0f + 0.5f) << 16 | std::uint32_t(rgb[1] * 255.0f + 0.5f) << 8 |
                      std::uint32_t(rgb[2] * 255.0f + 0.5f);
         bl.textureColorArg1Source = bl.textureAlphaArg1Source = kArgTexture;
@@ -3573,6 +3647,514 @@ private:
         bl.alphaBlendOp = kBlendOpAdd;
         mo.pNext = &bl;
         remix_.DrawInstance(&ii);
+    }
+
+    // A picture made here, for as long as the game runs (the tracks' own are let go with the track). False: Remix did not take it
+    bool own_picture(std::uint64_t hash, int w, int h, int levels, const std::vector<std::uint8_t>& px) {
+        remixapi_TextureInfo ti = {};
+        ti.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_INFO;
+        ti.hash = hash;
+        ti.width = std::uint32_t(w); ti.height = std::uint32_t(h);
+        ti.depth = 1;
+        ti.mipLevels = std::uint32_t(levels);
+        ti.format = REMIXAPI_FORMAT_R8G8B8A8_SRGB;
+        ti.data = px.data();
+        ti.dataSize = px.size();
+        remixapi_TextureHandle handle = nullptr;
+        if (remix_.CreateTexture(&ti, &handle) == REMIXAPI_ERROR_CODE_SUCCESS) return true;
+        logf("CreateTexture failed for an effect's picture (%dx%d)", w, h);
+        return false;
+    }
+    // The pictures of cracked and broken windows, made on a worker (about half a second each). Until they are there the windows stay whole
+    void glass_pictures() {
+        if (glass_ready_ || !new_cars_) return;
+        if (!glass_work_[0].valid()) {
+            for (int i = 0; i < 4; ++i) glass_work_[i] = std::async(std::launch::async, [i] { return i == 3 ? scratch_picture(1024) : i == 2 ? glass_film(256) : glass_picture(1024, i == 1); });
+            return;
+        }
+        for (const auto& w : glass_work_) if (w.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        glass_ready_ = true;
+        glass_ok_ = true;
+        const FxPicture scratches = glass_work_[3].get();
+        scratches_ok_ = env_on("B3_REMIX_SCRATCHES", true) && own_picture(kScratchTexture, scratches.w, scratches.h, scratches.levels, scratches.pixels);
+        for (int i = 0; i < 3; ++i) {
+            const FxPicture p = glass_work_[i].get();
+            glass_ok_ = own_picture(i == 2 ? kGlassFilmTexture : i ? kBrokenGlassTexture : kCrackedGlassTexture, p.w, p.h, p.levels, p.pixels) && glass_ok_;
+        }
+    }
+
+    // Remix has its own versions of the ray tracing shaders for coated materials and compiles them when the first one is
+    // drawn. Without this that is the first painted car, in the middle of a menu or a race. A coated triangle of 1 mm in
+    // the first pictures, where nobody sees it, brings them into the wait at the start.
+    void coat_warm_up(const float* at) {
+        if (!clear_coat_ || !paint_ || coat_frames_ >= 60) return;
+        if (!coat_mesh_) {
+            remixapi_MaterialInfoOpaqueClearCoatEXT coat = {};
+            coat.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_CLEAR_COAT_EXT;
+            coat.clearCoatWeight = 1.0f;
+            coat.clearCoatRoughness = 0.04f;
+            remixapi_MaterialInfoOpaqueEXT op = opaque_info();
+            op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+            op.pNext = &coat;
+            op.opacityConstant = 1.0f;
+            op.roughnessConstant = 1.0f;
+            op.alphaTestType = 7;
+            remixapi_MaterialInfo mi = {};
+            mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
+            mi.pNext = &op;
+            mi.hash = nonzero(fnv("b3 coat warm-up", 15));
+            mi.spriteSheetRow = 1;
+            mi.spriteSheetCol = 1;
+            mi.filterMode = 1;
+            remixapi_MaterialHandle mat = nullptr;
+            if (remix_.CreateMaterial(&mi, &mat) != REMIXAPI_ERROR_CODE_SUCCESS) mat = nullptr;
+            std::vector<remixapi_HardcodedVertex> v(3);
+            for (int k = 0; k < 3; ++k) {
+                v[std::size_t(k)] = {};
+                v[std::size_t(k)].position[0] = k == 1 ? 0.001f : 0.0f; v[std::size_t(k)].position[1] = k == 2 ? 0.001f : 0.0f;
+                v[std::size_t(k)].normal[2] = 1.0f;
+                v[std::size_t(k)].color = 0xFFFFFFFFu;
+            }
+            if (mat) coat_mesh_ = create_mesh(0x434F41545741524Dull, v, {0, 1, 2}, mat, false);
+            if (!coat_mesh_) { coat_frames_ = 60; logf("coat warm-up: could not be made, the coat's shaders come with the first painted car"); return; }
+            logf("coat warm-up: the shaders for painted cars are asked for with the first picture");
+        }
+        ++coat_frames_;
+        remixapi_InstanceInfo ii = {};
+        ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+        ii.mesh = coat_mesh_;
+        ii.doubleSided = 1;
+        for (int k = 0; k < 3; ++k) { ii.transform.matrix[k][k] = 1.0f; ii.transform.matrix[k][3] = at[k]; }
+        remix_.DrawInstance(&ii);
+    }
+
+    // the tiny triangle every emitter is; it faces +z
+    bool emitter_mesh() {
+        if (emitter_mesh_) return true;
+        if (emitter_failed_) return false;
+        std::vector<remixapi_HardcodedVertex> v(3);
+        for (int k = 0; k < 3; ++k) {
+            v[std::size_t(k)] = {};
+            v[std::size_t(k)].position[0] = k == 1 ? 0.02f : 0.0f; v[std::size_t(k)].position[1] = k == 2 ? 0.02f : 0.0f;
+            v[std::size_t(k)].normal[2] = 1.0f;
+            v[std::size_t(k)].color = 0xFFFFFFFFu;
+        }
+        emitter_mesh_ = create_mesh(0x454D495454455230ull, v, {0, 1, 2}, nullptr, false);
+        emitter_failed_ = !emitter_mesh_;
+        // Remix leaves out particles under 2 pixels across: a chip is that small a few metres from the camera
+        if (remix_.SetConfigVariable) remix_.SetConfigVariable("rtx.particles.minScreenSize", "0.25");
+        return emitter_mesh_ != nullptr;
+    }
+    float particle_dice() { spark_dice_ = spark_dice_ * 1664525u + 1013904223u; return float(spark_dice_ >> 8) / 16777216.0f; }
+    // the time since the last frame, for the number of emitters (once a frame, before sparks and puffs)
+    void particle_clock() {
+        const std::uint64_t now = SDL_GetTicksNS();
+        particle_dt_ = std::clamp(float(now - sparks_at_) * 1e-9f, 0.002f, 0.1f);
+        sparks_at_ = now;
+    }
+
+    // The sparks (FrameParams::sparks: those that appeared since the frame before), drawn as the game does: each flies its own path and leaves
+    // the streak it drew on the picture in the last kStreak seconds. Its tail is where the camera of that moment saw it, so a spark that
+    // the car leaves behind becomes metres long. Remix's own motion trail knows only the particle's speed and lies flat to the
+    // picture, so these are quads of ours: glowing, in space, turned towards the eye. All of it runs on the game's clock.
+    // B3_REMIX_SPARKS: their strength (0: none).
+    void sparks(const FrameParams& fp) {
+        const float now = fp.effect_time;
+        if (!material_override_ || sparks_ <= 0.0f || !cam_valid_) return;
+        Look at = {};
+        at.time = now;
+        for (int k = 0; k < 3; ++k) { at.eye[k] = cam_eye_[k]; at.right[k] = cam_right_[k]; at.up[k] = cam_up_[k]; at.fwd[k] = cam_fwd_[k]; }
+        if (!looks_.empty()) {
+            const Look& l = looks_.back();
+            const float d[3] = {at.eye[0] - l.eye[0], at.eye[1] - l.eye[1], at.eye[2] - l.eye[2]};
+            const bool cut = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 12.0f * 12.0f || at.fwd[0] * l.fwd[0] + at.fwd[1] * l.fwd[1] + at.fwd[2] * l.fwd[2] < 0.7f;
+            if (now < l.time || now - l.time > 0.5f) { live_sparks_.clear(); looks_.clear(); }
+            else if (cut) looks_.clear();
+            else if (now == l.time) looks_.pop_back();
+        }
+        looks_.push_back(at);
+        while (looks_.size() > 2 && looks_[1].time < now - kStreak) looks_.erase(looks_.begin());
+        for (const FrameParams::Spark& s : fp.sparks) {
+            live_sparks_.push_back(s);
+            ++drawn_sparks_[std::min<int>(s.kind, kSparkKinds - 1)];
+        }
+        std::erase_if(live_sparks_, [&](const FrameParams::Spark& s) { return !(now - s.born < s.life) || s.born > now + 0.5f; });
+        if (live_sparks_.size() > 4000) live_sparks_.erase(live_sparks_.begin(), live_sparks_.end() - 4000);
+        if (live_sparks_.empty() || !streak_ready()) return;
+        const auto place = [](const FrameParams::Spark& s, float t, float out[3]) {
+            const float a = t - s.born, fall = 0.5f * s.gravity * a * a;
+            out[0] = s.pos[0] + s.vel[0] * a;
+            out[1] = std::max(s.pos[1] + s.vel[1] * a, s.bounce_y + s.bounce_vy * a) + fall;
+            out[2] = s.pos[2] + s.vel[2] * a;
+        };
+        const float day = night_ ? 4.0f : rain_ ? 0.5f : 1.0f;   // (as the flames)
+        int drawn = 0;
+        for (std::size_t i = live_sparks_.size(); i-- > 0 && drawn < 600;) {   // the newest first
+            const FrameParams::Spark& s = live_sparks_[i];
+            // each spark its own: how long, how wide and which picture
+            const std::uint32_t own_id = std::uint32_t(fnv(&s.born, sizeof s.born, fnv(s.vel, sizeof s.vel, fnv(s.pos, sizeof s.pos))));
+            const auto dice = [own_id](std::uint32_t n) { return fx_detail::unit(own_id, n); };
+            const float from = std::max({s.born, now - kStreak * (0.5f + 0.5f * dice(1)), looks_.front().time});
+            if (!(now - from > 0.0005f)) continue;
+            float head[3], then[3], tail[3];
+            place(s, now, head);
+            place(s, from, then);
+            // the camera at `from`, between two of the remembered ones; then the same place in the picture of now
+            std::size_t n = 0;
+            while (n + 2 < looks_.size() && looks_[n + 1].time < from) ++n;
+            const Look &l0 = looks_[n], &l1 = looks_[std::min(n + 1, looks_.size() - 1)];
+            const float u = l1.time > l0.time ? std::clamp((from - l0.time) / (l1.time - l0.time), 0.0f, 1.0f) : 0.0f;
+            float c[3] = {};
+            for (int k = 0; k < 3; ++k) {
+                const float d = then[k] - (l0.eye[k] + (l1.eye[k] - l0.eye[k]) * u);
+                c[0] += d * (l0.right[k] + (l1.right[k] - l0.right[k]) * u);
+                c[1] += d * (l0.up[k] + (l1.up[k] - l0.up[k]) * u);
+                c[2] += d * (l0.fwd[k] + (l1.fwd[k] - l0.fwd[k]) * u);
+            }
+            for (int k = 0; k < 3; ++k) tail[k] = cam_eye_[k] + c[0] * cam_right_[k] + c[1] * cam_up_[k] + c[2] * cam_fwd_[k];
+            // only the part in front of the camera
+            const auto ahead = [&](const float p[3]) { return (p[0] - cam_eye_[0]) * cam_fwd_[0] + (p[1] - cam_eye_[1]) * cam_fwd_[1] + (p[2] - cam_eye_[2]) * cam_fwd_[2]; };
+            const float zh = ahead(head), zt = ahead(tail);
+            constexpr float kNear = 0.4f;
+            if ((zh < kNear && zt < kNear) || (zh > 150.0f && zt > 150.0f)) continue;
+            if (zh < kNear) for (int k = 0; k < 3; ++k) head[k] += (tail[k] - head[k]) * (kNear - zh) / (zt - zh);
+            if (zt < kNear) for (int k = 0; k < 3; ++k) tail[k] += (head[k] - tail[k]) * (kNear - zt) / (zh - zt);
+            float way[3], look[3], len = 0;
+            for (int k = 0; k < 3; ++k) { way[k] = tail[k] - head[k]; look[k] = 0.5f * (head[k] + tail[k]) - cam_eye_[k]; len += way[k] * way[k]; }
+            len = std::sqrt(len);
+            if (len < 0.01f) continue;
+            float side[3] = {way[1] * look[2] - way[2] * look[1], way[2] * look[0] - way[0] * look[2], way[0] * look[1] - way[1] * look[0]};
+            const float sl = std::sqrt(side[0] * side[0] + side[1] * side[1] + side[2] * side[2]);
+            for (int k = 0; k < 3; ++k) side[k] = sl > 1e-4f ? side[k] / sl : cam_right_[k];
+            const float face[3] = {(way[1] * side[2] - way[2] * side[1]) / len, (way[2] * side[0] - way[0] * side[2]) / len, (way[0] * side[1] - way[1] * side[0]) / len};
+            // at least about as wide as the PS2's picture could show, where one of its dots was 3 of ours
+            // (the thread takes under half of the picture's width, its flecks the rest)
+            const float half = 1.7f * (0.65f + 0.7f * dice(2)) *
+                               std::min(std::max(s.kind ? 0.14f : 0.024f, 0.0019f * std::max(std::min(zh, zt), kNear)), std::max(0.045f * len, 0.006f));   // (never stubby)
+            remixapi_Transform t = {};
+            const auto lay = [&](float wide, float from_side, float length) {
+                for (int k = 0; k < 3; ++k) {
+                    t.matrix[k][0] = side[k] * wide; t.matrix[k][1] = face[k] * std::fabs(wide); t.matrix[k][2] = way[k] * length;
+                    t.matrix[k][3] = head[k] + side[k] * from_side;
+                }
+            };
+            const float m = std::max({s.rgb[0], s.rgb[1], s.rgb[2], 0.01f}), old = (now - s.born) / s.life;
+            // the picture has the thin sparks' colours already; the broad ones keep their own. A spark cools as it flies
+            const float own = s.kind ? 1.0f : 0.2f, cool = std::clamp(old * 1.3f - 0.3f, 0.0f, 1.0f) * (0.4f + 0.6f * dice(3));
+            float hue[3];
+            // (gold from the start: as bright as they are, a paler colour turns to cream on the screen)
+            for (int k = 0; k < 3; ++k) hue[k] = (1.0f + (std::clamp(s.rgb[k] / m, 0.0f, 1.0f) - 1.0f) * own) * (k == 0 ? 1.0f : k == 1 ? 0.80f - 0.32f * cool : 0.46f - 0.36f * cool);
+            const float alpha = std::min(1.0f, 0.55f + 0.25f * m) * std::clamp((1.0f - old) * 4.0f, 0.0f, 1.0f);
+            const auto which = [&](std::uint32_t n) { return kStreakPicture + int(dice(n) * (kStreaks - 0.001f)); };
+            lay(dice(4) < 0.5f ? half : -half, 0.0f, 1.0f);
+            flame_part(flame_core_mesh_, t, hue, 110.0f * day * sparks_, which(5), alpha);
+            // its glow, wider and orange
+            static constexpr float kGlow[3] = {1.0f, 0.62f, 0.30f};
+            lay(half * 1.7f, 0.0f, 1.0f);
+            const float glow[3] = {hue[0] * kGlow[0], hue[1] * kGlow[1], hue[2] * kGlow[2]};
+            flame_part(flame_core_mesh_, t, glow, 2.5f * day * sparks_, kStreakGlow, alpha);
+            // finer ones beside it, and at the end of its life some burst
+            if (drawn < 300)
+                for (std::uint32_t n = 0; n < 2; ++n) {
+                    if (dice(10 + n) < 0.35f) continue;
+                    lay(half * (0.28f + 0.22f * dice(12 + n)), half * (dice(14 + n) - 0.5f) * 9.0f, 0.25f + 0.45f * dice(16 + n));
+                    flame_part(flame_core_mesh_, t, hue, 110.0f * day * sparks_, which(18 + n), alpha * 0.8f);
+                }
+            const float burst = (old - 0.45f - 0.3f * dice(20)) / 0.18f;
+            if (!s.kind && dice(21) < 0.22f && burst > 0.0f && burst < 1.0f && zh > kNear && zh < 40.0f) {
+                const float size = (0.05f + 0.09f * dice(22)) * (0.4f + 0.6f * std::sqrt(burst)), a = 6.2831853f * dice(23), ca = std::cos(a) * size, sa = std::sin(a) * size;
+                for (int k = 0; k < 3; ++k) {
+                    t.matrix[k][0] = cam_right_[k] * ca + cam_up_[k] * sa; t.matrix[k][1] = cam_up_[k] * ca - cam_right_[k] * sa;
+                    t.matrix[k][2] = -cam_fwd_[k] * size; t.matrix[k][3] = head[k];
+                }
+                flame_part(flame_glow_mesh_, t, hue, 110.0f * day * sparks_, kBurstPicture + int(dice(24) * (kBursts - 0.001f)), std::min(1.0f, 1.4f - burst));
+            }
+            ++drawn;
+        }
+        most_streaks_ = std::max(most_streaks_, drawn);
+        if (SDL_GetTicks() - sparks_logged_at_ > 5000) {
+            sparks_logged_at_ = SDL_GetTicks();
+            std::string line;
+            for (int k = 0; k < kSparkKinds; ++k)
+                if (const unsigned n = std::exchange(drawn_sparks_[k], 0u)) line += " " + std::to_string(k) + ":" + std::to_string(n);
+            logf("sparks: new since the last line (kind:how many)%s, at most %d streaks at once", line.empty() ? " none" : line.c_str(), std::exchange(most_streaks_, 0));
+        }
+    }
+    // The sparks' pictures (b3gfx_remix_fx_pictures.h). Their strength does nothing above the display level
+    // (rtx.hostCalibration.exposureRelativeEmissiveBlends caps it there), so only the picture and the tint make a spark yellower.
+    bool streak_ready() {
+        if (!flame_ready()) return false;
+        if (!streak_picture_) {
+            streak_picture_ = true;
+            const auto give = [this](int which, const FxPicture& p) { own_picture(kFlameTexture + std::uint64_t(which), p.w, p.h, p.levels, p.pixels); };
+            for (int n = 0; n < kStreaks; ++n) give(kStreakPicture + n, streak_picture(n));
+            for (int n = 0; n < kBursts; ++n) give(kBurstPicture + n, burst_picture(n));
+            FxPicture glow;
+            glow.w = 32;
+            glow.h = 64;
+            glow.pixels.assign(std::size_t(32 * 64 * 4), 255);
+            for (int y = 0; y < glow.h; ++y)
+                for (int x = 0; x < glow.w; ++x) {
+                    const float t = 1.0f - (float(y) + 0.5f) / 64, wide = std::min(1.0f, std::sqrt(t * 14)) * std::sqrt(1 - t);
+                    const float u = std::min(1.0f, std::fabs((float(x) + 0.5f) / 16 - 1) / std::max(wide, 0.05f));
+                    std::uint8_t* o = &glow.pixels[std::size_t(y * 32 + x) * 4];
+                    o[3] = glow_opacity(o, (1 - u) * (1 - u) * std::min(1.0f, 2.5f * (1 - t)));
+                }
+            fx_smaller_sizes(glow);
+            give(kStreakGlow, glow);
+        }
+        return true;
+    }
+    // How fast the game's clock runs against the real one: Remix's particles slow down with a crash's Impact Time and stop in a pause
+    void particle_pace(const FrameParams& fp) {
+        const float step = fp.effect_time - std::exchange(spark_now_, fp.effect_time);
+        if (step < 0.0f || step > 0.5f || !remix_.SetConfigVariable) return;
+        game_pace_ += (std::min(step / particle_dt_, 1.5f) - game_pace_) * 0.12f;
+        const float want = game_pace_ > 0.85f ? 1.0f : std::round(game_pace_ * 10.0f) / 10.0f;
+        if (std::fabs(want - pace_set_) < 0.05f) return;
+        pace_set_ = want;
+        char text[16];
+        std::snprintf(text, sizeof text, "%.1f", double(want));
+        remix_.SetConfigVariable("rtx.particles.timeScale", text);
+    }
+
+    // One emitter for this frame at `pos`, throwing its particles the way of `vel` (up when it stands still)
+    void emitter(const float pos[3], const float vel[3], remixapi_MaterialHandle mat, bool adds, remixapi_InstanceInfoParticleSystemEXT& ps) {
+        // z along the way, x and y square to it
+        float z[3] = {0.0f, 1.0f, 0.0f}, l = 0;
+        for (int k = 0; k < 3; ++k) l += vel[k] * vel[k];
+        l = std::sqrt(l);
+        if (l > 0.05f) for (int k = 0; k < 3; ++k) z[k] = vel[k] / l;
+        const float up[3] = {std::fabs(z[1]) > 0.9f ? 1.0f : 0.0f, std::fabs(z[1]) > 0.9f ? 0.0f : 1.0f, 0.0f};
+        float x[3] = {up[1] * z[2] - up[2] * z[1], up[2] * z[0] - up[0] * z[2], up[0] * z[1] - up[1] * z[0]};
+        const float lx = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+        for (float& v : x) v /= lx;
+        const float y[3] = {z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]};
+        remixapi_InstanceInfo ii = {};
+        ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+        ii.mesh = emitter_mesh_;
+        ii.doubleSided = 1;
+        ii.categoryFlags = REMIXAPI_INSTANCE_CATEGORY_BIT_PARTICLE;
+        for (int k = 0; k < 3; ++k) { ii.transform.matrix[k][0] = x[k]; ii.transform.matrix[k][1] = y[k]; ii.transform.matrix[k][2] = z[k]; ii.transform.matrix[k][3] = pos[k]; }
+        remixapi_InstanceInfoMaterialOverrideEXT mo = {};
+        mo.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_OVERRIDE_EXT;
+        mo.material = mat;
+        remixapi_InstanceInfoBlendEXT bl = {};
+        bl.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT;
+        bl.tFactor = 0xFFFFFFFFu;
+        bl.textureColorArg1Source = bl.textureAlphaArg1Source = kArgTexture;
+        bl.textureColorArg2Source = bl.textureAlphaArg2Source = kArgVertexColour;   // (the particle's colour)
+        bl.textureColorOperation = bl.textureAlphaOperation = kOpModulate;
+        bl.writeMask = 0xF;
+        bl.alphaTestCompareOp = kCmpAlways;
+        bl.alphaBlendEnabled = 1;
+        bl.srcColorBlendFactor = kBlendSrcAlpha;
+        bl.dstColorBlendFactor = adds ? kBlendOne : kBlendInvSrcAlpha;
+        bl.colorBlendOp = kBlendOpAdd;
+        bl.srcAlphaBlendFactor = kBlendOne;
+        bl.dstAlphaBlendFactor = kBlendZero;
+        bl.alphaBlendOp = kBlendOpAdd;
+        ps.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SYSTEM_EXT;
+        ps.hideEmitter = 1;
+        ii.pNext = &mo;
+        mo.pNext = &bl;
+        bl.pNext = &ps;
+        remix_.DrawInstance(&ii);
+    }
+    // The game's smoke, dust, pieces, glass, fire and explosions (FrameParams::particles: those that appeared since the frame before) as
+    // particles of Remix (b3gfx_remix_particles.h: the looks). Remix makes kPuffRate particles a second at every emitter: a frame gets as many emitters as its new particles need,
+    // and a system has constant numbers, so a look has a few classes of speed and size. A particle's own opacity becomes its chance.
+    // B3_REMIX_PARTICLES: how many (1: as many as the game; 0: none).
+    void puffs(const FrameParams& fp) {
+        if (!material_override_ || puffs_ <= 0.0f) return;
+        if (!puff_ready_) {   // the pictures, on a worker: about a tenth of a second
+            if (!puff_work_.valid()) {
+                puff_work_ = std::async(std::launch::async, [] {
+                    std::vector<FxPicture> all;
+                    for (int k = 0; k < int(PuffPicture::kCount); ++k) all.push_back(puff_picture(PuffPicture(k)));
+                    return all;
+                });
+                return;
+            }
+            if (puff_work_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            const std::vector<FxPicture> all = puff_work_.get();
+            for (std::size_t k = 0; k < all.size(); ++k)
+                if (!own_picture(kPuffTexture + k, all[k].w, all[k].h, all[k].levels, all[k].pixels)) puffs_ = 0.0f;
+            puff_ready_ = true;
+            return;
+        }
+        if (fp.particles.empty() || !emitter_mesh()) return;
+        static constexpr float kSpeed[kPuffSpeeds] = {0.4f, 1.8f, 5.0f, 12.0f, 26.0f}, kSpeedTo[kPuffSpeeds] = {0.9f, 3.0f, 8.0f, 18.0f, 1e9f};   // m/s
+        static constexpr float kSize[kPuffSizes] = {0.35f, 0.65f, 1.0f}, kSizeTo[kPuffSizes] = {0.5f, 0.82f, 1e9f};
+        std::vector<const FrameParams::Particle*> of[FrameParams::kParticleKinds][kPuffSpeeds][kPuffSizes];
+        for (const FrameParams::Particle& p : fp.particles) {
+            const float d[3] = {p.pos[0] - cam_eye_[0], p.pos[1] - cam_eye_[1], p.pos[2] - cam_eye_[2]};
+            if (p.kind >= FrameParams::kParticleKinds || !(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 200.0f * 200.0f)) continue;
+            if (particle_dice() > p.alpha) continue;
+            const float v = std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]);
+            int c = 0, z = 0;
+            while (c < kPuffSpeeds - 1 && !(v < kSpeedTo[c])) ++c;
+            while (z < kPuffSizes - 1 && !(p.size < kSizeTo[z])) ++z;
+            of[p.kind][c][z].push_back(&p);
+            ++drawn_puffs_[p.kind];
+        }
+        for (int look = 0; look < kPuffLookCount; ++look) {
+            const PuffLook& l = kPuffLooks[look];
+            for (int c = 0; c < kPuffSpeeds; ++c)
+                for (int z = 0; z < kPuffSizes; ++z) {
+                    const auto& list = of[l.kind][c][z];
+                    if (list.empty()) continue;
+                    const float rate = l.sure ? 4.0f * kPuffRate : kPuffRate;
+                    const std::size_t wanted = std::size_t(float(list.size()) * l.amount * puffs_ / (rate * particle_dt_) + particle_dice());
+                    const std::size_t n = std::min<std::size_t>(std::max<std::size_t>(wanted, l.sure ? 1 : 0), 32);
+                    remixapi_MaterialHandle mat = n ? puff_material(l) : nullptr;
+                    if (!mat) continue;
+                    const float from = particle_dice();
+                    for (std::size_t i = 0; i < n; ++i) {
+                        const FrameParams::Particle& p = *list[std::min(std::size_t((float(i) + from) / float(n) * float(list.size())), list.size() - 1)];
+                        puff_emitter(p, l, mat, kSpeed[c], kSize[z], rate);
+                    }
+                }
+        }
+        if (SDL_GetTicks() - puffs_logged_at_ > 5000) {
+            puffs_logged_at_ = SDL_GetTicks();
+            std::string line;
+            for (int k = 0; k < FrameParams::kParticleKinds; ++k)
+                if (const unsigned n = std::exchange(drawn_puffs_[k], 0u)) line += " " + std::to_string(k) + ":" + std::to_string(n);
+            logf("particles since the last line (kind:how many):%s", line.empty() ? " none" : line.c_str());
+        }
+    }
+    remixapi_MaterialHandle puff_material(const PuffLook& l) {
+        // under a roof the sky does not light the smoke
+        const bool sky = !l.glows && sky_lit_ && !under_roof_;
+        const float strength = l.glows ? 12.0f * (night_ ? 4.0f : rain_ ? 0.5f : 1.0f) * l.strength : 0.0f;   // (as the flames)
+        const std::uint32_t key = std::uint32_t(l.picture) | (sky ? 8u : 0u) | std::uint32_t(strength * 10.0f + 0.5f) << 4;
+        const auto known = puff_mats_.find(key);
+        if (known != puff_mats_.end()) return known->second;
+        remixapi_MaterialHandle& mat = puff_mats_[key];
+        const std::uint64_t picture = kPuffTexture + std::uint64_t(l.picture);
+        wchar_t tex[24] = {};
+        std::swprintf(tex, 24, L"0x%016llX", static_cast<unsigned long long>(picture));
+        remixapi_MaterialInfoOpaqueSkyLitParticleEXT lit = {};
+        lit.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_SKY_LIT_PARTICLE_EXT;
+        lit.skyLitParticle = 1;
+        remixapi_MaterialInfoOpaqueEXT op = opaque_info();
+        op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+        op.pNext = sky ? &lit : nullptr;
+        op.albedoConstant = {1.0f, 1.0f, 1.0f};
+        op.opacityConstant = 1.0f;
+        op.roughnessConstant = 1.0f;
+        op.alphaTestType = 7;
+        op.useDrawCallAlphaState = 1;
+        remixapi_MaterialInfo mi = {};
+        mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
+        mi.pNext = &op;
+        mi.hash = nonzero(fnv(&key, sizeof key, kPuffTexture));   // (the key holds the picture; with it in the start value too, the two cancel out)
+        mi.albedoTexture = tex;
+        if (l.glows) {
+            mi.emissiveTexture = tex;
+            mi.emissiveColorConstant = {1.0f, 1.0f, 1.0f};
+            mi.emissiveIntensity = strength * 5.0f;   // (see flame_part)
+        }
+        mi.spriteSheetRow = mi.spriteSheetCol = kPuffSheet;
+        mi.filterMode = 1;
+        if (remix_.CreateMaterial(&mi, &mat) != REMIXAPI_ERROR_CODE_SUCCESS) { mat = nullptr; logf("particles: CreateMaterial failed for picture %d", int(l.picture)); }
+        return mat;
+    }
+    void puff_emitter(const FrameParams::Particle& p, const PuffLook& l, remixapi_MaterialHandle mat, float speed, float size, float rate) {
+        float sizes[kPuffKeys], colours[kPuffKeys][4];
+        puff_curve(l, sizes, colours);
+        if (l.glows) for (float* c : colours) c[3] = std::min(1.0f, kGlowGain * glow_opacity(c, c[3]));
+        remixapi_Float2D small[kPuffKeys], big[kPuffKeys];
+        remixapi_Float4D dark[kPuffKeys], light[kPuffKeys];
+        for (int k = 0; k < kPuffKeys; ++k) {
+            const float cm = sizes[k] * size * 100.0f;
+            small[k] = {0.75f * cm, 0.75f * cm};
+            big[k] = {1.25f * cm, 1.25f * cm};
+            const float* c = colours[k];
+            dark[k] = {0.85f * c[0], 0.85f * c[1], 0.85f * c[2], 0.75f * c[3]};
+            light[k] = {c[0], c[1], c[2], c[3]};
+        }
+        if (l.picture == PuffPicture::kSmoke && !l.glows && sky_lit_ && !under_roof_)   // (the sky alone lights it too blue)
+            for (int k = 0; k < kPuffKeys; ++k)
+                for (remixapi_Float4D* c : {&dark[k], &light[k]}) { c->y *= 0.94f; c->z *= 0.84f; }
+        float left[1] = {-l.spin}, right[1] = {l.spin};
+        remixapi_Float3D free[1] = {{0.0f, 0.0f, 0.0f}};   // (no limit)
+        remixapi_InstanceInfoParticleSystemEXT ps = {};
+        ps.maxNumParticles = 1000;
+        ps.minColor = {dark, kPuffKeys};
+        ps.maxColor = {light, kPuffKeys};
+        ps.minRotationSpeed = {left, 1};
+        ps.maxRotationSpeed = {right, 1};
+        ps.initialRotationDeviationDegrees = 180.0f;
+        ps.minSize = {small, kPuffKeys};
+        ps.maxSize = {big, kPuffKeys};
+        ps.maxVelocity = {free, 1};
+        ps.minTimeToLive = 0.75f * l.life;
+        ps.maxTimeToLive = 1.15f * l.life;
+        ps.initialVelocityFromNormal = speed * 100.0f;
+        ps.initialVelocityConeAngleDegrees = 14.0f;
+        ps.dragCoefficient = l.drag;
+        ps.gravityForce = l.gravity * 100.0f;
+        ps.useTurbulence = l.turbulence > 0.0f;
+        ps.turbulenceForce = l.turbulence * 100.0f;
+        ps.turbulenceFrequency = 0.6f;
+        if (l.bounce >= 0.0f) {
+            ps.enableCollisionDetection = 1;
+            ps.collisionThickness = 30.0f;
+            ps.collisionRestitution = l.bounce;
+        }
+        ps.spriteSheetMode = 2;   // (one of the picture's sixteen, for its whole life)
+        ps.randomFlipAxis = 3;
+        ps.spawnRatePerSecond = rate;
+        emitter(p.pos, p.vel, mat, l.glows, ps);
+    }
+
+    // The light of fire and explosions on what is round them: Remix's glowing particles light nothing. New fire near a light feeds it; it dies
+    // away when none comes. The first eight.
+    void fire_lights(const FrameParams& fp, std::vector<remixapi_LightHandle>& made) {
+        const std::uint64_t now = SDL_GetTicks();
+        std::erase_if(fires_, [&](const Fire& f) { return now >= f.until; });
+        if (puffs_ <= 0.0f || !lights_on_) return;
+        const auto burns = [&](const float (&pos)[3], FireGlow g) {
+            Fire* at = nullptr;
+            for (Fire& f : fires_) {
+                const float d[3] = {pos[0] - f.pos[0], pos[1] - f.pos[1], pos[2] - f.pos[2]};
+                if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 9.0f) { at = &f; break; }
+            }
+            const std::uint64_t until = now + std::uint64_t(g.seconds * 1000.0f);
+            if (!at) {
+                if (fires_.size() < 8) fires_.push_back({{pos[0], pos[1] + 0.5f, pos[2]}, g.power, now, until, ++fire_ids_});
+                return;
+            }
+            for (int k = 0; k < 3; ++k) at->pos[k] += 0.1f * (pos[k] + (k == 1 ? 0.5f : 0.0f) - at->pos[k]);
+            const float left = at->power * float(at->until - now) / float(std::max<std::uint64_t>(1, at->until - at->from));
+            if (g.power >= left) { at->power = g.power; at->from = now; at->until = until; }
+        };
+        for (const FrameParams::Particle& p : fp.particles)
+            if (const FireGlow g = fire_glow(p.kind); g.power > 0.0f) burns(p.pos, g);
+        if (sparks_ > 0.0f)   // where metal grinds, it flickers
+            for (const FrameParams::Spark& s : fp.sparks) burns(s.pos, {s.kind ? 0.8f : 0.5f, 0.12f});
+        for (const Fire& f : fires_) {
+            const float left = float(f.until - now) / float(std::max<std::uint64_t>(1, f.until - f.from));
+            const float flicker = 0.85f + 0.15f * std::sin(float(now % 100000) * 0.043f + float(f.id));
+            const float level = f.power * left * flicker * (night_ ? 8.0f * night_car_lamp_ : light_scale_) * puffs_;
+            remixapi_LightInfoSphereEXT sp = {};
+            sp.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT;
+            sp.position = {f.pos[0], f.pos[1], f.pos[2]};
+            sp.radius = 0.5f;
+            sp.volumetricRadianceScale = 1.0f;
+            remixapi_LightInfo li = {};
+            li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
+            li.pNext = &sp;
+            li.hash = nonzero(fnv(&f.id, sizeof f.id, 0x46495245ull));
+            li.radiance = {level, 0.42f * level, 0.12f * level};
+            li.isDynamic = 1;
+            remixapi_LightHandle h = nullptr;
+            if (remix_.CreateLight(&li, &h) != REMIXAPI_ERROR_CODE_SUCCESS || !h) continue;
+            remix_.DrawLightInstance(h);
+            made.push_back(h);
+        }
     }
 
     enum Skip { kSkipOverlay, kSkipSky, kSkipLine, kSkipReflection, kSkipEffect, kSkipNight, kSkipDynamic, kSkipNoMesh, kSkipBakedShadow, kSkipFaded, kSkipCount };
@@ -3672,7 +4254,7 @@ private:
         const bool car = it.shading == Shading::kCar;
         // car glass: the car's glass entry (CarParams::glass, the windows), or a blended car draw. The windows reach the
         // backend as opaque draws, so the blend state alone misses them.
-        const bool car_glass = car && (blended || it.car().glass);
+        const bool car_glass = car && (blended || it.car().glass_entry);
         // a lamp the game names as one (DrawItem::day_glow: tunnel fittings, street lamps, lit signs, traffic lights)
         // glows by day too (B3_REMIX_GLOW; 0: none)
         bool lamp = track && it.day_glow && glow_ > 0.0f && it.blend != Blend::kAlpha;
@@ -3746,7 +4328,7 @@ private:
             const auto t = texs_.find(it.texture);
             sea = t != texs_.end() && !t->second.name.empty() && (',' + sea_names_ + ',').find(',' + t->second.name + ',') != std::string::npos;
         }
-        const MatKind kind = pane_ ? MatKind::kPane : car_glass ? MatKind::kGlass
+        const MatKind kind = pane_ ? MatKind::kPane : car_glass ? (!it.car().glass_entry || !textured ? MatKind::kGlass : it.car().glass_state > 1 ? MatKind::kBroken : MatKind::kGlass)
                              : car && paint_ ? (it.car().wheel ? MatKind::kRubber : chassis_ && chassis_part(it) ? MatKind::kChassis : MatKind::kPaint)
                              : lamp ? (glow_mask ? MatKind::kGlowMask : MatKind::kGlow)
                              : sign ? (night_ ? MatKind::kSignNight : rain_ ? MatKind::kSignRain : MatKind::kSign) : sea ? MatKind::kSea : water ? MatKind::kWater : wet ? MatKind::kWet
@@ -3956,6 +4538,15 @@ private:
                 ++drawn_decals_;
             }
         }
+        const auto only_cracks = [](remixapi_InstanceInfoBlendEXT& b) {   // the picture's cracks, the rest cut away (shattered_texture)
+            b.textureColorArg1Source = b.textureAlphaArg1Source = kArgTexture;
+            b.textureColorOperation = b.textureAlphaOperation = kOpSelectArg1;
+            b.alphaTestEnabled = 1;
+            b.alphaTestCompareOp = kCmpGreaterEqual;
+            b.alphaTestReferenceValue = kCrackCut;
+            b.alphaBlendEnabled = 0;
+        };
+        if (kind == MatKind::kBroken) only_cracks(bl);
         if (dump_) dump_draw(it, inst, fix, on_ground, cutout, bl);
         remixapi_InstanceInfoMaterialOverrideEXT mo = {};
         mo.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_OVERRIDE_EXT;
@@ -3968,6 +4559,16 @@ private:
               static_.take(ii, bl, mat, !at_origin(it.model) || is_flag(it)))) {
             remix_.DrawInstance(&ii);
             if (moving_log_ && track && !at_origin(it.model)) moving_line(it, false);
+        }
+        // a cracked window: the pane stays, its cracks are the same mesh again just in front of it
+        if (kind == MatKind::kGlass && car_glass && textured && it.car().glass_entry && it.car().glass_state == 1 && material_override_) {
+            if (const remixapi_MaterialHandle cracks = material(it.texture, true, MatKind::kBroken)) {
+                only_cracks(bl);
+                mo.material = cracks;
+                for (auto& row : ii.transform.matrix)
+                    for (int c = 0; c < 3; ++c) row[c] *= kCrackLift;
+                remix_.DrawInstance(&ii);
+            }
         }
         ++drawn_;
         if (car) ++drawn_cars_;
@@ -4424,7 +5025,7 @@ private:
     // under the opaque 2D stage.
     void flat_scene(int w, int h) {
         if (!flat_mesh_) {
-            remixapi_MaterialInfoOpaqueEXT op = {};
+            remixapi_MaterialInfoOpaqueEXT op = opaque_info();
             op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
             op.albedoConstant = {0.0f, 0.0f, 0.0f};
             op.opacityConstant = 1.0f;
@@ -4477,6 +5078,8 @@ private:
             ii.transform.matrix[k][3] = kEye[k] + kFwd[k] * 5.0f;
         }
         remix_.DrawInstance(&ii);
+        const float behind[3] = {kEye[0], kEye[1], kEye[2] + kFwd[2] * 6.0f};   // (the sheet hides it)
+        coat_warm_up(behind);
     }
     void draw_hud(const FrameParams& fp, const std::vector<DrawItem>& overlay, int w, int h, bool live) {
         const int mode = hud_mode(live && !overlay.empty());
@@ -4524,9 +5127,17 @@ private:
             scene_time_ = fp.scene_time;
             retain_now_ = retain_this_frame();
             static_.begin();
+            glass_pictures();
             for (const DrawItem& it : items) draw_item(it);
             cars_.finish(remix_);
             if (retain_now_) static_.end(remix_);
+            if (damaged_panes_[0] || damaged_panes_[1]) {   // (parts of cars drawn with cracked and with broken windows)
+                if (SDL_GetTicks() - panes_logged_at_ > 5000) {
+                    panes_logged_at_ = SDL_GetTicks();
+                    logf("car windows: %u parts with cracked and %u with broken ones in this frame%s", damaged_panes_[0], damaged_panes_[1], glass_ok_ ? "" : " (their pictures are not there)");
+                }
+                damaged_panes_[0] = damaged_panes_[1] = 0;
+            }
             if (rain_draw_) { rain_check(fp, *rain_draw_); rain_draw_ = nullptr; }
             {   // the falling rain (b3_rain): the inputs and the camera sent to Remix
                 const float cam[4][4] = {{cam_right_[0], cam_right_[1], cam_right_[2], 1.0f / cam_tan_[0]},
@@ -4542,6 +5153,13 @@ private:
             }
             point_lights(fp);
             flames(fp);
+            const float below[3] = {cam_eye_[0], cam_eye_[1] - 60.0f, cam_eye_[2]};
+            coat_warm_up(below);
+            particle_clock();
+            particle_pace(fp);
+            sparks(fp);
+            under_roof_ = fp.roofed > (under_roof_ ? 0.4f : 0.6f);
+            puffs(fp);
         }
         if (hud_) {
             std::vector<DrawItem> ov;
@@ -4556,10 +5174,10 @@ private:
             draw_hud(fp, ov, w, h, has3d);
         }
         const remixapi_ErrorCode e = remix_.Present(nullptr);
-        if (!keeps_unused_) {   // 2 s of the new track on screen
-            const std::uint64_t now = SDL_GetTicks();
-            if (!world_since_ || !has3d || extra_loading().load(std::memory_order_acquire)) world_since_ = now;
-            else if (now - world_since_ > 2000) { world_since_ = 0; keep_unused(true); }
+        if (!keeps_unused_) {   // a few frames after the new look is there, or with the race's first frame
+            const bool loads = extra_loading().load(std::memory_order_acquire);
+            loaded_frames_ = loads ? 0 : loaded_frames_ + 1;
+            if ((has3d && !loads) || loaded_frames_ >= 5) { loaded_frames_ = 0; keep_unused(true); }
         }
         if (loading_mods_) {
             const bool loads = extra_.step(SDL_GetTicks(), loading_mods_());
@@ -4678,6 +5296,35 @@ private:
     remixapi_MeshHandle flame_glow_mesh_ = nullptr, flame_core_mesh_ = nullptr;
     std::unordered_map<std::uint32_t, remixapi_MaterialHandle> flame_mats_;
     unsigned drawn_flames_ = 0;
+    static constexpr float kStreak = 0.085f;       // seconds of its way in a spark's streak (the game: 0.049)
+    static constexpr int kSparkKinds = 6, kStreakPicture = 20, kStreaks = 4, kStreakGlow = 24, kBurstPicture = 25, kBursts = 2;
+    int most_streaks_ = 0;
+    float sparks_ = 1.0f;              // B3_REMIX_SPARKS: the sparks' strength (0: none)
+    remixapi_MeshHandle emitter_mesh_ = nullptr;
+    struct Look { float time, eye[3], right[3], up[3], fwd[3]; };
+    std::vector<Look> looks_;          // the camera of the last moments, the newest at the end
+    std::vector<FrameParams::Spark> live_sparks_;
+    bool streak_picture_ = false;
+    float spark_now_ = 0.0f, game_pace_ = 1.0f, pace_set_ = 1.0f;
+    std::uint64_t sparks_at_ = 0, sparks_logged_at_ = 0;
+    std::uint32_t spark_dice_ = 1;
+    float particle_dt_ = 1.0f / 60;
+    bool emitter_failed_ = false;
+    static constexpr float kPuffRate = 60.0f;     // particles a second at one emitter
+    static constexpr int kPuffSpeeds = 5, kPuffSizes = 3;
+    float puffs_ = 1.0f;               // B3_REMIX_PARTICLES
+    bool sky_lit_ = false, under_roof_ = false, puff_ready_ = false;
+    std::future<std::vector<FxPicture>> puff_work_;
+    std::unordered_map<std::uint32_t, remixapi_MaterialHandle> puff_mats_;
+    unsigned drawn_puffs_[FrameParams::kParticleKinds] = {};
+    std::uint64_t puffs_logged_at_ = 0;
+    struct Fire { float pos[3]; float power; std::uint64_t from, until; std::uint32_t id; };
+    std::vector<Fire> fires_;
+    std::uint32_t fire_ids_ = 0;
+    unsigned drawn_sparks_[kSparkKinds] = {};
+    std::future<FxPicture> glass_work_[4];   // (the last: the scratches)
+    bool scratches_ok_ = false;
+    bool glass_ready_ = false, glass_ok_ = false;
     unsigned flames_logged_ = 0;
     std::uint64_t flames_at_ = 0;
     std::unordered_map<std::uint32_t, remixapi_MaterialHandle> signal_mats_;
@@ -4744,6 +5391,8 @@ private:
     bool cloth_on_ = false;      // the mod has the flags' cloth (or B3_REMIX_CLOTH=1)
     float scene_time_ = 0;       // FrameParams::scene_time of this frame
     std::unordered_map<std::uint64_t, DamagedEntry> damaged_;   // car damage: the damaged parts' own meshes
+    unsigned damaged_panes_[2] = {};   // this frame's draws of cars with cracked, with broken windows
+    std::uint64_t panes_logged_at_ = 0;
     std::unordered_map<std::uint64_t, int> damaged_seen_;       // this frame's damaged draws per content key
     std::unordered_map<std::uint64_t, remixapi_MaterialHandle> materials_;
     std::unordered_map<std::uint64_t, remixapi_TextureHandle> remix_textures_;
@@ -4752,6 +5401,8 @@ private:
     std::vector<std::uint8_t> hud_black_, hud_white_, hud_px_;
     bool flat_ = false;            // this frame has a 2D stage and no 3D scene (films, menus, loading screens)
     bool hud_new_flat_ = false;    // the overlay kept in hud_new_px_ is such a stage's
+    remixapi_MeshHandle coat_mesh_ = nullptr;   // coat_warm_up
+    int coat_frames_ = 0;
     remixapi_MeshHandle flat_mesh_ = nullptr;
     enum { kHudOff = 0, kHudOld = 1, kHudNew = 2 };
     static constexpr const char* kHudNames[3] = {"off", "old", "new"};
@@ -4795,7 +5446,8 @@ private:
     RemixTracks tracks_;   // which track's mod is loaded
     using LoadingModCount = std::uint32_t (__stdcall*)();
     bool keeps_unused_ = true;                 // keep_unused
-    std::uint64_t world_since_ = 0;
+    bool had_track_ = false;
+    int loaded_frames_ = 0;
     LoadingModCount loading_mods_ = nullptr;   // the runtime's remixapi_GetLoadingModCount; null: an older runtime
     ExtraLoading extra_;
     RemixStatic static_;   // the draws registered once

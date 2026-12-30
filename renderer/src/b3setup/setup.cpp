@@ -8,6 +8,7 @@
 #include "b3launcher/spawn.h"
 #include "b3launcher/update_net.h"
 #include "b3port/fileio.h"
+#include "b3port/user_dir.h"
 
 #include <zlib.h>
 
@@ -15,6 +16,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -177,6 +179,37 @@ bool write_state(const fs::path& folder, const std::map<std::string, std::string
     std::string s;
     for (const auto& [k, v] : m) s += k + "\t" + v + "\n";
     return b3io::replace_file(folder / kState, s);
+}
+
+// the list's text; "" and `why` when it cannot be had
+std::string read_list(const std::string& list, const std::atomic<bool>* cancel, std::string& why) {
+    std::string text;
+    if (https(list)) {
+        const auto r = get(list, 0, [&](int st, const char* d, std::size_t n) { if (st == 200 && text.size() + n < (1u << 20)) text.append(d, n); return true; }, cancel);
+        if (!r.ok) { why = "The download page cannot be reached: " + r.error + "."; return {}; }
+        if (r.status != 200) { why = "The download page has no file list (HTTP " + std::to_string(r.status) + ")."; return {}; }
+    } else {
+        std::ifstream f(b3io::u8path(list), std::ios::binary);
+        text.assign(std::istreambuf_iterator<char>(f), {});
+    }
+    if (text.empty()) why = "Cannot read " + list + ".";
+    return text;
+}
+// what of the list is new for an installation. A changed program or runtime under our renderer: everything after the first
+// changed one of these three is unpacked again, because they replace each other's files
+std::vector<File> new_files(const std::vector<File>& files, const std::map<std::string, std::string>& state) {
+    bool again = false;
+    std::vector<File> todo;
+    for (const File& f : files) {
+        const auto it = state.find(f.name);
+        const bool same = it != state.end() && it->second == f.sha256, base = f.part == "game" || f.part == "runtime" || f.part == "renderer";
+        if (!same && base) again = true;
+        if (!same || (base && again)) todo.push_back(f);
+    }
+    return todo;
+}
+void leave_out(std::vector<File>& files, bool rooms, bool cars) {
+    std::erase_if(files, [&](const File& f) { return (f.part == "rooms" && !rooms) || (f.part == "cars" && !cars); });
 }
 
 }  // namespace
@@ -450,34 +483,18 @@ void install(const Job& job, Progress& p) {
     say("Looking at the disc image");
     if (const std::string e = check_disc(job.disc); !e.empty()) return stop(e);
     say("Reading the list of files");
-    std::string text, why;
-    if (https(job.list)) {
-        const auto r = get(job.list, 0, [&](int st, const char* d, std::size_t n) { if (st == 200 && text.size() + n < (1u << 20)) text.append(d, n); return true; }, &p.cancel);
-        if (!r.ok) return stop("The download page cannot be reached: " + r.error + ".");
-        if (r.status != 200) return stop("The download page has no file list (HTTP " + std::to_string(r.status) + ").");
-    } else {
-        std::ifstream f(b3io::u8path(job.list), std::ios::binary);
-        text.assign(std::istreambuf_iterator<char>(f), {});
-        if (text.empty()) return stop("Cannot read " + job.list + ".");
-    }
+    std::string why;
+    const std::string text = read_list(job.list, &p.cancel, why);
+    if (text.empty()) return stop(why);
     std::vector<File> files;
     if (!parse_list(text, files, &why)) return stop("The download page has a problem: " + why + ".");
-    std::erase_if(files, [&](const File& f) { return (f.part == "rooms" && !job.rooms) || (f.part == "cars" && !job.cars); });
+    leave_out(files, job.rooms, job.cars);
     std::error_code ec;
     const fs::path dl = job.folder / "download";
     fs::create_directories(dl, ec);
     if (ec) return stop("Cannot make the folder " + b3io::u8string(job.folder) + ". Choose another one.");
     auto state = read_state(job.folder);
-    // a changed program or runtime under our renderer: everything after the first changed one of these three is unpacked
-    // again, because they replace each other's files
-    bool again = false;
-    std::vector<File> todo;
-    for (const File& f : files) {
-        const auto it = state.find(f.name);
-        const bool same = it != state.end() && it->second == f.sha256, base = f.part == "game" || f.part == "runtime" || f.part == "renderer";
-        if (!same && base) again = true;
-        if (!same || (base && again)) todo.push_back(f);
-    }
+    const std::vector<File> todo = new_files(files, state);
     std::uint64_t need = 0, most = 0, total = 0, done = 0;
     for (const File& f : todo) { need += f.unpacked; most = std::max(most, f.bytes); total += f.bytes * 2; }   // a download and an unpacking count the same
     if (const auto sp = fs::space(job.folder, ec); !ec && sp.available < need + most + 500000000ull)
@@ -575,6 +592,109 @@ void install(const Job& job, Progress& p) {
     { std::lock_guard l(p.m); p.done = 1; p.left = 0; p.doing = "Everything is ready"; }
     p.ok = true;
     p.over = true;
+}
+
+// ---- news, and the player's own port ----
+
+Update look_for_update(const std::string& list, const fs::path& folder, bool rooms, bool cars, const std::atomic<bool>* cancel) {
+    Update u;
+    std::string why;
+    const std::string text = read_list(list, cancel, why);
+    std::stringstream s(text);
+    for (std::string l; std::getline(s, l);)
+        if (l.rfind("# program\t", 0) == 0) u.program = std::atoi(l.c_str() + 10) > kProgram;
+    std::vector<File> files;
+    u.known = !text.empty() && parse_list(text, files, &why);
+    if (!u.known) return u;
+    leave_out(files, rooms, cars);
+    for (const File& f : new_files(files, read_state(folder))) u.bytes += f.bytes;
+    return u;
+}
+
+namespace {
+constexpr int kSaves = 5;   // profile-1.sav .. profile-5.sav (src/native/save_store.h)
+std::string save_name(int n) { return "profile-" + std::to_string(n) + ".sav"; }
+bool has_saves(const fs::path& d) {
+    std::error_code ec;
+    for (int n = 1; n <= kSaves; ++n) if (fs::is_regular_file(d / save_name(n), ec)) return true;
+    return false;
+}
+// a data folder's saves: the folder chosen in the port's launcher (launcher.ini, saves_dir), else its own
+fs::path saves_of(const fs::path& data) {
+    std::ifstream f(data / "launcher.ini", std::ios::binary);
+    fs::path chosen;
+    for (std::string l; std::getline(f, l);) {
+        const std::size_t e = l.find('=');
+        if (e == std::string::npos || l[0] == '#') continue;
+        const auto trim = [](std::string v) { const std::size_t a = v.find_first_not_of(" \t"), b = v.find_last_not_of(" \t\r"); return a == std::string::npos ? std::string() : v.substr(a, b - a + 1); };
+        if (trim(l.substr(0, e)) == "saves_dir") chosen = b3io::u8path(trim(l.substr(e + 1)));
+    }
+    if (chosen.is_absolute() && has_saves(chosen)) return chosen;
+    return has_saves(data / "saves") ? data / "saves" : fs::path();
+}
+}  // namespace
+
+fs::path other_saves() {
+    const fs::path d = b3io::platform_user_dir();
+    return d.empty() ? d : saves_of(d);
+}
+fs::path saves_in(const fs::path& c) {
+    if (has_saves(c)) return c;
+    for (const fs::path& d : {c, c / "native", c / "appdata" / "native"})
+        if (const fs::path s = saves_of(d); !s.empty()) return s;
+    return {};
+}
+std::string bring_saves(const fs::path& from, const fs::path& folder, bool& ok) {
+    ok = false;
+    std::error_code ec;
+    const fs::path to = folder / "saves", old = to / "backups";
+    fs::create_directories(old, ec);
+    if (ec) return "Cannot write into " + b3io::u8string(to) + ".";
+    if (fs::equivalent(from, to, ec)) return "These are the saves B3 RTX already uses.";
+    char stamp[32];
+    const std::time_t now = std::time(nullptr);
+    std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", std::localtime(&now));
+    int copied = 0, kept = 0;
+    for (int n = 1; n <= kSaves; ++n) {
+        const fs::path a = from / save_name(n), b = to / save_name(n), part = to / (save_name(n) + ".new");
+        if (!fs::is_regular_file(a, ec)) continue;
+        // the copy first, then the old one out of the way: whatever goes wrong, no save is lost
+        if (!fs::copy_file(a, part, fs::copy_options::overwrite_existing, ec)) return "Cannot copy the saves: " + ec.message() + ".";
+        if (fs::exists(b, ec)) {
+            fs::copy_file(b, old / ("profile-" + std::to_string(n) + "-" + stamp + ".sav"), ec);
+            if (ec) { std::error_code e2; fs::remove(part, e2); return "Cannot keep a copy of the old saves: " + ec.message() + "."; }
+            ++kept;
+        }
+        fs::rename(part, b, ec);
+        if (ec) return "Cannot copy the saves: " + ec.message() + ".";
+        ++copied;
+    }
+    if (!copied) return "There are no saves in " + b3io::u8string(from) + ".";
+    if (fs::is_regular_file(from / "active-slot.txt", ec)) fs::copy_file(from / "active-slot.txt", to / "active-slot.txt", fs::copy_options::overwrite_existing, ec);
+    ok = true;
+    std::string say = copied == 1 ? "Your save was copied." : std::to_string(copied) + " saves were copied.";
+    if (kept) say += " The ones that were here are in saves/backups.";
+#ifndef _WIN32
+    // the game runs with Proton and has a data folder of its own there
+    const fs::path data = from.filename() == "saves" ? from.parent_path() : b3io::platform_user_dir();
+    if (fs::exists(data / "pc_settings.ini", ec) || fs::is_directory(data / "mods", ec)) {
+        const auto given = b3io::getenv("WINEPREFIX");
+        const fs::path in = (given ? b3io::u8path(*given) : folder / "proton") / "drive_c/users/steamuser/AppData/Roaming/b3port/native";
+        fs::create_directories(in, ec);
+        bool all = !ec;
+        for (const char* n : {"pc_settings.ini", "controls.ini", "mods.ini"}) {
+            if (!fs::is_regular_file(data / n, ec)) continue;
+            if (fs::exists(in / n, ec)) fs::copy_file(in / n, in / (std::string(n) + "." + stamp), ec);
+            all = fs::copy_file(data / n, in / n, fs::copy_options::overwrite_existing, ec) && all;
+        }
+        if (fs::is_directory(data / "mods", ec)) {
+            fs::copy(data / "mods", in / "mods", fs::copy_options::recursive | fs::copy_options::update_existing, ec);
+            all = !ec && all;
+        }
+        say += all ? " So were your settings, controls and mods." : " Your settings and mods could not all be copied.";
+    }
+#endif
+    return say;
 }
 
 // ---- the start ----

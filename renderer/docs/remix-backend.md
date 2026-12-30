@@ -23,7 +23,7 @@ more). When the runtime does not load or start, a message box and the log say wh
 
 PC SETTINGS leaves out the rows that Remix's picture does not have or that would damage it (the graphics API, the quality
 preset, anti-aliasing, render scale, HD packs, draw distance, mirror mode, the raster shadows and reflections and so on);
-GRAPHICS starts with a row that names Remix's own menu (ALT + X). Those settings are held at their defaults
+GRAPHICS starts with a row that names Remix's own menu (ALT + X). Those settings are held at their defaults (road reflections: off, their pipelines hung the first frame under Wine)
 (`b3settings::remix_settings`), also in safe mode and when another program wrote them; the player's file keeps its values.
 
 The `[b3remix]` lines in the log: the API version, the options in effect, the first camera and sun, each texture sent
@@ -91,6 +91,8 @@ screenshots, the car pages' pictures, photo mode's shots: these show the SDL ren
 | `B3_REMIX_NAMES` | 1 | 0: no log line per texture, material and mesh |
 | `B3_REMIX_TINT` | 1 | the track's prelit vertex colours kept as an albedo tint, their hue only (brightest channel 1: the baked light's warmth and the green under the trees, not its light and shade); 0: marked as baked lighting and left out |
 | `B3_REMIX_FLAME` | 1 | The boost flames' strength (0: none) |
+| `B3_REMIX_SPARKS` | 1 | The sparks' strength (0: none) |
+| `B3_REMIX_PARTICLES` | 1 | How many of the other particles (smoke, dust, pieces, glass, fire, explosions; 0: none) |
 | `B3_REMIX_TWO_SIDED` | 0 | 1: every face two-sided (by default the draws the game culls are single-sided) |
 | `B3_REMIX_SMOOTH_NORMALS` | 1 | 0: meshes without normals stay without (flat shaded) |
 | `B3_REMIX_PANES` | 1 | The solid reflection layers behind building windows drawn as dark glass (0: left out, the windows of some buildings are holes in the original look) |
@@ -228,7 +230,7 @@ disc image, never shipped. On Linux the game runs through umu-launcher (Proton),
 
 - `tools/setup_build.sh OUT [linux|windows]` builds it; `tools/setup_build_linux.sh OUT` builds the Linux file for distribution in an
   Ubuntu 22.04 container. Neither `gen/` nor `src/libs/` is compiled in; the script stops if that ever changes.
-- Without a window: `b3rtx --install --disc F --folder D [--list files.txt] [--no-rooms] [--no-cars]`.
+- Without a window: `burnout3-rtx --install --disc F --folder D [--list files.txt] [--no-rooms] [--no-cars]`.
 - `--clicks "x,y .." --shot out.bmp` clicks the real window at places of the page and draws it into a file.
 - `tools/setup_pictures.py cars|rooms ORIGINAL NEW` cuts the pictures beside the two options.
 - `--picture out.bmp --state start|busy|ready|error` draws the page into a file.

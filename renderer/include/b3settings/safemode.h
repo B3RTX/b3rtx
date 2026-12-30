@@ -56,7 +56,8 @@ std::string safe_mode_guards_off(const StartDecision& d, bool last_run_overrun);
 bool log_shows_guard_overrun(const std::string& path);
 
 // The user's settings lowered for a safe start (display and quality only)
-Settings safe_settings(Settings s);
+// `remix`: a build drawn by RTX Remix. The effects and distances cost it next to nothing and stay as the player set them.
+Settings safe_settings(Settings s, bool remix = false);
 
 }  // namespace b3settings
 

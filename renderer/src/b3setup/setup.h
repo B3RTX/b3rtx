@@ -59,6 +59,24 @@ void install(const Job& job, Progress& p);
 // Whether a finished installation is in `folder` (its burnout3-rtx.txt says so and the program is there)
 bool installed(const fs::path& folder);
 
+// Whether the release has something new for this installation. kProgram: this program's own number; the list may name a newer one
+// in a line "# program<tab>number" (a comment to older programs).
+inline constexpr int kProgram = 2;
+struct Update {
+    bool known = false;               // the list was read
+    bool program = false;             // a newer setup program is out
+    std::uint64_t bytes = 0;          // to download, 0: nothing new
+};
+Update look_for_update(const std::string& list, const fs::path& folder, bool rooms, bool cars, const std::atomic<bool>* cancel);
+
+// The player's own Burnout 3 port (burnout3-native), if there is one: where its saves are; empty: none found.
+fs::path other_saves();
+// The saves folder in what the player chose: the folder itself, or an installation or data folder of the port; empty: none in it
+fs::path saves_in(const fs::path& chosen);
+// Copies the saves from `from` into <folder>/saves. A save that is replaced goes to saves/backups first. Linux: the port's settings,
+// controls and mods come along (on Windows both use the same ones). What was done, for the player; `ok` false: what went wrong.
+std::string bring_saves(const fs::path& from, const fs::path& folder, bool& ok);
+
 struct Launch {
     fs::path disc, folder;
     int width = 0, height = 0;        // 0: the port's own choice

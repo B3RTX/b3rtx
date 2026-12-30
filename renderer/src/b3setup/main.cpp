@@ -17,12 +17,14 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <future>
 #include <memory>
 #include <thread>
 
 #ifndef B3SETUP_LIST
 #define B3SETUP_LIST "https://github.com/B3RTX/b3rtx/releases/latest/download/files.txt"
 #endif
+#define B3SETUP_PAGE "https://github.com/B3RTX/b3rtx/releases/latest"
 
 // the typeface (Kanit, SIL Open Font License, font/OFL.txt), so that the page looks the same on every system
 #define EMBED(name, file) \
@@ -67,7 +69,10 @@ struct App {
     int focus = -1, items = 0;                    // the keyboard's place
     bool enter = false, quit = false;
     std::mutex dialog;                            // the file dialogs answer on their own thread
-    std::string picked_disc, picked_folder;
+    std::string picked_disc, picked_folder, picked_saves;
+    std::future<Update> asking;                   // the look at the release page, once at the start and after an update
+    std::atomic<bool> no_more{false};             // ... given up: the program ends
+    Update news;
     std::intptr_t game = 0;
 };
 struct Size { const char* name; int w, h; };
@@ -179,6 +184,18 @@ void card(float y, float h) { dr::round_rect({M, y, W - 2 * M, h}, 12, dr::rgba(
 void SDLCALL got_disc(void* p, const char* const* files, int) { App& a = *static_cast<App*>(p); if (files && *files) { std::lock_guard l(a.dialog); a.picked_disc = *files; } }
 void SDLCALL got_folder(void* p, const char* const* files, int) { App& a = *static_cast<App*>(p); if (files && *files) { std::lock_guard l(a.dialog); a.picked_folder = *files; } }
 
+void SDLCALL got_saves(void* p, const char* const* files, int) { App& a = *static_cast<App*>(p); if (files && *files) { std::lock_guard l(a.dialog); a.picked_saves = *files; } }
+
+void ask(App& a) {
+    a.news = {};
+    if (!a.ready || a.asking.valid()) return;
+    a.asking = std::async(std::launch::async, [list = a.list, folder = a.folder, rooms = a.rooms, cars = a.cars, stop = &a.no_more] { return look_for_update(list, folder, rooms, cars, stop); });
+}
+void bring(App& a, const fs::path& from) {
+    bool ok = false;
+    a.note = from.empty() ? "There are no Burnout 3 saves (profile-1.sav) in that folder." : bring_saves(from, a.folder, ok);
+}
+
 bool busy(const App& a) { return a.job && !a.job->over; }
 void begin(App& a) {
     if (a.worker.joinable()) a.worker.join();
@@ -246,8 +263,10 @@ void page(App& a) {
     if (!a.note.empty()) { say = a.note; c = kInk; }
     if (say.empty()) {
         if (!a.system_error.empty()) { say = a.system_error; c = kBad; }
+        else if (a.ready && a.news.program) { say = "A new B3 RTX program is out. Get it from the download page, then start it in place of this one: your game and saves stay."; c = kHotLight; }
+        else if (a.ready && a.news.bytes) { say = "An update is ready: " + amount(double(a.news.bytes)) + " to download. Your saves and settings stay."; c = kHotLight; }
         else if (a.ready) { say = disc_ok ? "Everything is installed. The very first start prepares the graphics for a few minutes." : "Everything is installed. Choose your disc image to play."; }
-        else say = disc_ok ? "Ready to install. This downloads about 15 GB and needs about 35 GB of space." : "Choose your disc image to begin.";
+        else say = disc_ok ? "Ready to install. This downloads about 17 GB and needs about 37 GB of space." : "Choose your disc image to begin.";
     }
     float y = choose ? 564 : 458;
     for (const std::string& l : a.text->wrap(say, 16, W - 2 * M)) { if (y > (choose ? 590 : 505)) break; put(a, l, M, y, 16, c); y += 22; }
@@ -261,7 +280,15 @@ void page(App& a) {
             const std::string e = start_game({a.disc, a.folder, kSizes[a.size].w, kSizes[a.size].h, a.fullscreen}, &a.game);
             a.note = e.empty() ? "The game is starting. The very first start shows \"Compiling shaders\" for a few minutes." : e;
         }
-        if (button(a, {W - M - 190, 576, 190, 42}, "Look for updates", false, disc_ok && !a.game)) begin(a);
+        if (a.news.program) {
+            if (button(a, {W - M - 220, 566, 220, 62}, "Get the update", true)) SDL_OpenURL(B3SETUP_PAGE);
+        } else if (button(a, a.news.bytes ? SDL_FRect{W - M - 220, 566, 220, 62} : SDL_FRect{W - M - 190, 576, 190, 42}, a.news.bytes ? "Update" : "Look for updates", a.news.bytes != 0, disc_ok && !a.game)) begin(a);
+        // the saves of the player's own port: found where it keeps them, else the player shows the folder
+        if (button(a, {M, 576, 220, 42}, "Bring over my saves", false, !a.game)) {
+            if (const fs::path from = other_saves(); !from.empty()) bring(a, from);
+            else SDL_ShowOpenFolderDialog(got_saves, &a, a.win, nullptr, false);
+        }
+        put(a, "from burnout3-native", M + 8, 622, 13, kDim);
     } else if (button(a, {W / 2 - 130, 612, 260, 50}, "Install", true, disc_ok && a.system_error.empty())) begin(a);
     put(a, "A fan project without any connection to the owners of Burnout. The game program comes from github.com/u0rhs/burnout3-native.", M, H - 28, 13, kDim);
 }
@@ -297,7 +324,8 @@ int picture(App& a, const std::string& out, const std::string& state) {
         a.job->done = .37; a.job->doing = "Downloading the remade textures (6 of 13)"; a.job->speed = 23.4e6; a.job->left = 9100000000ull;
         if (state == "error") { a.job->over = true; a.job->error = "Not enough free space in /games/b3rtx: 34.8 GB are needed, 12.1 GB are free."; }
     }
-    a.ready = state == "ready";
+    a.ready = state == "ready" || state == "update";
+    if (state == "update") a.news.bytes = 6200000;
     page(a);
     SDL_RenderPresent(a.ren);
     return SDL_SaveBMP(s, out.c_str()) ? 0 : 1;
@@ -357,6 +385,7 @@ int main(int argc, char** argv) {
     a.system_error = check_system();
     set_disc(a, j.disc.empty() ? a.disc : j.disc);
     set_folder(a, j.folder.empty() ? a.folder : j.folder);
+    ask(a);
     Uint64 then = SDL_GetTicks() + 500;
     while (!a.quit) {
         a.click = a.enter = false;
@@ -376,8 +405,9 @@ int main(int argc, char** argv) {
             }
         } while (SDL_PollEvent(&e));
         {
-            std::string d, f;
-            { std::lock_guard l(a.dialog); std::swap(d, a.picked_disc); std::swap(f, a.picked_folder); }
+            std::string d, f, from;
+            { std::lock_guard l(a.dialog); std::swap(d, a.picked_disc); std::swap(f, a.picked_folder); std::swap(from, a.picked_saves); }
+            if (!from.empty() && a.ready && !busy(a) && !a.game) bring(a, saves_in(b3io::u8path(from)));
             if (!d.empty()) { set_disc(a, b3io::u8path(d)); save(a); }
             if (!f.empty()) {   // a folder that holds other things gets one of its own inside
                 fs::path p = b3io::u8path(f);
@@ -385,14 +415,16 @@ int main(int argc, char** argv) {
                 if (!installed(p) && !fs::exists(p / "burnout3-rtx.txt", ec) && !fs::exists(p / "download", ec) && !fs::is_empty(p, ec)) p /= "B3 RTX";
                 set_folder(a, p);
                 save(a);
+                ask(a);
             }
         }
         if (a.job && a.job->over && a.worker.joinable()) {
             a.worker.join();
             const bool ok = a.job->ok;
             a.ready = installed(a.folder);
-            if (ok) a.job.reset();
+            if (ok) { a.job.reset(); ask(a); }
         }
+        if (a.asking.valid() && a.asking.wait_for(std::chrono::seconds(0)) == std::future_status::ready) a.news = a.asking.get();
         if (a.game) {
             b3launcher::Child c{a.game};
             if (const auto code = b3launcher::poll_exit(c)) {
@@ -426,6 +458,7 @@ int main(int argc, char** argv) {
         }
         SDL_RenderPresent(a.ren);
     }
+    a.no_more = true;
     if (a.job) a.job->cancel = true;
     if (a.worker.joinable()) a.worker.join();
     if (a.ren) SDL_DestroyRenderer(a.ren);

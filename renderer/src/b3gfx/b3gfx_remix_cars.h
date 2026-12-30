@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -32,10 +34,21 @@
 #include <utility>
 #include <vector>
 
+#include "b3gfx_remix_fx_pictures.h"
 #include "b3gfx_remix_paint.h"
 #include "remix/remix_c.h"
 
 namespace b3gfx {
+
+// An opaque material to fill in. Remix's neural rendering (DLSS NR) leaves a surface alone whose mask is 0, and a zeroed struct says 0:
+// the mask is on at full strength, as for a material that says nothing about it
+inline remixapi_MaterialInfoOpaqueEXT opaque_info() {
+    remixapi_MaterialInfoOpaqueEXT o = {};
+    o.enableDlssControlMask = 1;
+    o.dlssControlMaskIntensity = o.dlssControlMaskToneStrength = o.dlssControlMaskStructuralStrength = 1.0f;
+    return o;
+}
+
 namespace {
 
 class RemixCars {
@@ -51,6 +64,9 @@ public:
         float lamp = 0.0f;             // how brightly this draw's lamp glows (emissive intensity), 0: off
         remixapi_MaterialHandle own_paint = nullptr;   // for a colour the file does not know: the material made from the game's own picture
         const OwnPaint* own = nullptr; // the player's own paint (CAR PAINT); null: the game's colours
+        int glass = 0;                 // the windows: 0 whole, 1 cracked, 2 broken
+        int blurred_wheel = 0;         // CarParams::blurred_wheel: 1 the whole wheel is drawn in place of this draw, 2 nothing
+        bool scratches = false;        // their picture is there: dents scrape the paint
         bool new_bsdf = false;         // the runtime reads remixapi_MaterialInfoOpenPbrEXT
     };
 
@@ -98,14 +114,16 @@ public:
         Car& c = cars_[owner->first];
         if (c.failed) return false;
         if (!c.loaded && !load(remix, c)) return false;
-        const DrawKey& key = c.draws[owner->second];
+        DrawKey key = c.draws[owner->second];
+        // (not by the file's role alone: a fast wheel's list can share a draw with the wheel at rest, and only that draw's parts were left of the wheel)
+        if (d.blurred_wheel && key.wheel) key.role = d.blurred_wheel == 1 ? kBlurredWheel : kNothing;
         if (key.role == kNothing) return true;
         if (!key.wheel) { std::memcpy(body_, d.model, sizeof body_); body_car_ = owner->first; }
         const Colour* paint = nullptr;
         for (const Colour& k : c.colours) if (k.picture == d.picture) paint = &k;
         if (paint && d.own) paint = own_colour(remix, owner->first, *paint, *d.own);
         const bool dented = d.zones && d.zone_count > 0;
-        if (join_ && !dented && !key.wheel && key.role == kOwn) wait(owner->first, d, paint, key.painted);
+        if (join_ && !dented && !d.glass && !key.wheel && key.role == kOwn) wait(owner->first, d, paint, key.painted);
         else draw_parts(remix, c, key, d, d.model, paint);
         return true;
     }
@@ -113,6 +131,11 @@ public:
     // after the last draw of a frame: the cars that waited
     void finish(remixapi_Interface& remix) {
         ++frame_;
+        for (auto it = scratched_.begin(); it != scratched_.end();) {   // (what nobody has shown for some seconds goes)
+            if (it->second.last + 300 >= frame_) { ++it; continue; }
+            if (it->second.mesh) remix.DestroyMesh(it->second.mesh);
+            it = scratched_.erase(it);
+        }
         bool made = false;   // (one set a frame: a big one takes a few ms)
         for (std::size_t g = 0; g < waiting_; ++g) {
             Group& w = groups_[g];
@@ -128,8 +151,9 @@ public:
                 for (const Draw& d : w.draws) draw_parts(remix, c, {d.content, kOwn, false, false}, d, w.model, w.paint);
                 continue;
             }
-            for (const JoinedPart& p : j.parts)
-                draw_mesh(remix, p.mesh, own_material(remix, c, p.material, w.paint, w.own_paint, p.lamp == kNoLamp ? 0.0f : w.draws[p.lamp].lamp, w.draws.front().new_bsdf), w.model, nullptr);
+            for (const JoinedPart& p : j.parts) {
+                draw_mesh(remix, p.mesh, own_material(remix, c, p.material, w.paint, w.own_paint, p.lamp == kNoLamp ? 0.0f : w.draws[p.lamp].lamp, w.draws.front().new_bsdf, w.draws.front().glass), w.model, nullptr);
+            }
             joined_count_ += unsigned(j.parts.size());
         }
         waiting_ = 0;
@@ -148,6 +172,7 @@ public:
                 {
                 for (remixapi_MeshHandle* h : {&p.still, &p.bending}) if (*h) { remix.DestroyMesh(*h); *h = nullptr; }
                 for (remixapi_MeshHandle& h : p.again) if (h) { remix.DestroyMesh(h); h = nullptr; }
+                for (auto& kind : p.panes) for (remixapi_MeshHandle& h : kind) if (h) { remix.DestroyMesh(h); h = nullptr; }
             }
             c.points.clear();
             c.points.shrink_to_fit();
@@ -158,6 +183,8 @@ public:
         }
         for (auto& kv : joined_) for (JoinedPart& p : kv.second.parts) if (p.lamp == kNoLamp) remix.DestroyMesh(p.mesh);   // (a lamp's is its part's)
         joined_.clear();
+        for (auto& kv : scratched_) if (kv.second.mesh) remix.DestroyMesh(kv.second.mesh);
+        scratched_.clear();
         waiting_ = 0;
         for (auto& kv : made_) if (kv.second) remix.DestroyMaterial(kv.second);
         made_.clear();
@@ -196,6 +223,9 @@ private:
         std::uint32_t material = 0, side = 0, first_point = 0, points = 0, first_corner = 0, corners = 0;
         bool wheel = false, zoned = false, still_failed = false, bending_failed = false;
         remixapi_MeshHandle still = nullptr, bending = nullptr;
+        remixapi_MeshHandle panes[2][2] = {};          // a damaged window (shatter): laid out round its impact, with the hole cut; each still, bending
+        bool panes_failed[2][2] = {};
+        std::vector<std::array<float, 4>> zone_middles;   // of the points that follow each damage zone, and their weight (zone_damage)
         remixapi_MeshHandle again[kWheels - 1] = {};   // a wheel's part: the same mesh for the car's other wheels (Draw::nth)
     };
     struct Car {
@@ -437,28 +467,298 @@ private:
                 std::memcpy(m, model, sizeof m);
             }
             const bool bend = dented && p.zoned;
+            if (d.glass && window(c.materials[p.material])) { draw_damaged_window(remix, c, i, d, m, bend, bones); continue; }
             remixapi_MeshHandle& mesh = bend ? p.bending : nth && p.wheel ? p.again[nth - 1] : p.still;
             if (!mesh && !(bend ? p.bending_failed : p.still_failed)) {
                 mesh = make_mesh(remix, c, {i}, bend, nth && p.wheel && !bend ? mix(&nth, sizeof nth, part_tag(c, i, bend)) : part_tag(c, i, bend));
                 if (!mesh) (bend ? p.bending_failed : p.still_failed) = true;
             }
             const bool tinted = d.own && (d.own->mode & OwnPaint::kRims) && p.wheel && rim(c.materials[p.material]);
-            draw_mesh(remix, mesh, tinted ? rim_material(remix, c, p.material, d.own->rim, d.new_bsdf) : own_material(remix, c, p.material, paint, d.own_paint, d.lamp, d.new_bsdf), m, bend ? bones : nullptr);
+            if (bend && d.scratches && c.materials[p.material].kind == kPaint) draw_scratches(remix, c, i, d, m, bones);
+            draw_mesh(remix, mesh, tinted ? rim_material(remix, c, p.material, d.own->rim, d.new_bsdf) : own_material(remix, c, p.material, paint, d.own_paint, d.lamp, d.new_bsdf, d.glass), m, bend ? bones : nullptr);
         }
     }
-    remixapi_MaterialHandle own_material(remixapi_Interface& remix, const Car& c, std::uint32_t index, const Colour* paint, remixapi_MaterialHandle own_paint, float lamp, bool new_bsdf) {
+    remixapi_MaterialHandle own_material(remixapi_Interface& remix, const Car& c, std::uint32_t index, const Colour* paint, remixapi_MaterialHandle own_paint, float lamp, bool new_bsdf, int glass) {
         const Material& m = c.materials[index];
+        if (glass && window(m)) return damaged_glass(remix, c, index, glass, false, new_bsdf);
         if (m.kind == kPaint) return paint ? material(remix, c, index, paint, 0.0f, new_bsdf) : own_paint;
         return material(remix, c, index, nullptr, (m.flags & kLit) ? lamp : 0.0f, new_bsdf);
     }
-    void draw_mesh(remixapi_Interface& remix, remixapi_MeshHandle mesh, remixapi_MaterialHandle own, const float* m, const remixapi_Transform* bones) {
+    static bool window(const Material& m) { return m.kind == kGlass && !std::strcmp(m.name, "glass"); }   // (the lamps' covers have other names)
+    // A damaged window's two layers: the pane, tinted as before with a film of splinters, and the cracks cut out in front of it. A broken
+    // window's pane has a real hole (shatter). The parts' picture positions are metres.
+    remixapi_MaterialHandle damaged_glass(remixapi_Interface& remix, const Car& c, std::uint32_t index, int state, bool cracks, bool new_bsdf) {
+        const int which = state * 2 + int(cracks);
+        const std::uint64_t key = mix(&which, sizeof which, mix(&index, sizeof index, mix(c.name.data(), c.name.size(), mix("b3car damaged glass", 19))));
+        if (const auto known = made_.find(key); known != made_.end()) return known->second;
+        const Material& m = c.materials[index];
+        wchar_t picture[24] = {};
+        std::swprintf(picture, 24, L"0x%016llX", static_cast<unsigned long long>(!cracks ? kGlassFilmTexture : state == 1 ? kCrackedGlassTexture : kBrokenGlassTexture));
+        remixapi_MaterialInfoOpenPbrEXT pbr = {};
+        pbr.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPEN_PBR_EXT;
+        pbr.bodySize = 104;
+        pbr.revision = 1;
+        pbr.flags = REMIXAPI_OPEN_PBR_FLAG_USE_NEW_BSDF;
+        remixapi_MaterialInfoOpaqueEXT lines = opaque_info();
+        lines.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+        lines.albedoConstant = {1.0f, 1.0f, 1.0f};
+        lines.opacityConstant = 1.0f;
+        lines.roughnessConstant = 0.25f;
+        lines.alphaTestType = 6;   // (at least the reference)
+        lines.alphaReferenceValue = kCrackCut;
+        if (new_bsdf) lines.pNext = &pbr;
+        remixapi_MaterialInfoTranslucentEXT glass = {};
+        glass.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_TRANSLUCENT_EXT;
+        glass.transmittanceTexture = picture;
+        glass.useDiffuseLayer = 1;
+        glass.refractiveIndex = 1.5f;
+        glass.transmittanceColor = {m.colour[0], m.colour[1], m.colour[2]};
+        glass.thinWallThickness_hasvalue = 1;
+        glass.thinWallThickness_value = 0.005f;
+        glass.transmittanceMeasurementDistance = glass.thinWallThickness_value;
+        remixapi_MaterialInfoTextureTransformEXT size = {};
+        size.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_TEXTURE_TRANSFORM_EXT;
+        size.textureScale_hasvalue = 1;
+        size.textureScale_value = {1.0f / kGlassPictureMetres, 1.0f / kGlassPictureMetres};
+        size.pNext = cracks ? static_cast<void*>(&lines) : static_cast<void*>(&glass);
+        remixapi_MaterialInfo mi = {};
+        mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
+        mi.pNext = &size;
+        mi.hash = key;
+        mi.albedoTexture = cracks ? picture : nullptr;
+        mi.spriteSheetRow = mi.spriteSheetCol = 1;
+        mi.filterMode = 1;
+        mi.wrapModeU = mi.wrapModeV = 1;
+        remixapi_MaterialHandle h = nullptr;
+        if (const remixapi_ErrorCode e = remix.CreateMaterial(&mi, &h); e != REMIXAPI_ERROR_CODE_SUCCESS) {
+            if (fails_++ < 5) log_("car " + c.name + ": CreateMaterial failed (error " + std::to_string(int(e)) + ") for its damaged windows");
+            h = nullptr;
+        }
+        return made_[key] = h;
+    }
+    // How hard each damage zone of a part is hit, 0 .. kScratchLevels: how far its matrix moves the middle of what follows it
+    static constexpr int kScratchLevels = 6;
+    static std::array<std::uint8_t, kBones> zone_damage(const Car& c, Part& p, const Draw& d) {
+        std::array<std::uint8_t, kBones> level = {};
+        auto& mid = p.zone_middles;
+        if (mid.empty()) {
+            mid.resize(kBones, {});
+            for (std::uint32_t i = 0; i < p.points; ++i) {
+                const FilePoint& s = c.points[p.first_point + i];
+                for (int k = 0; k < 4; ++k)
+                    if (s.share[k] > 0.0f && s.zone[k] < kBones) { for (std::size_t a = 0; a < 3; ++a) mid[s.zone[k]][a] += s.p[a] * s.share[k]; mid[s.zone[k]][3] += s.share[k]; }
+            }
+            for (auto& q : mid) if (q[3] >= 0.01f) for (std::size_t a = 0; a < 3; ++a) q[a] /= q[3];
+        }
+        for (int z = 0; z < std::min(d.zone_count, kBones - 1); ++z) {
+            const std::array<float, 4>& at = mid[std::size_t(z)];
+            if (at[3] < 0.01f) continue;
+            float away = 0;
+            for (int r = 0; r < 3; ++r) {
+                float q = d.zones[z][12 + r] - at[std::size_t(r)];
+                for (int k = 0; k < 3; ++k) q += d.zones[z][k * 4 + r] * at[std::size_t(k)];
+                away += q * q;
+            }
+            level[std::size_t(z)] = std::uint8_t(std::clamp(int(std::sqrt(away) / 0.02f + 0.5f), 0, kScratchLevels));   // (2 cm a step)
+        }
+        return level;
+    }
+    // Bared metal over the paint of a dented part, a mesh of its own just above it. Its vertices carry the damage of their zones as their
+    // alpha (scratch_picture). It bends with the part and is made again when a zone gets worse
+    void draw_scratches(remixapi_Interface& remix, Car& c, std::uint32_t part, const Draw& d, const float* m, const remixapi_Transform* bones) {
+        const std::array<std::uint8_t, kBones> level = zone_damage(c, c.parts[part], d);
+        if (std::all_of(level.begin(), level.end(), [](std::uint8_t l) { return l == 0; })) return;
+        Scratched& s = scratched_[mix(level.data(), level.size(), mix("scratches", 9, part_tag(c, part, true)))];
+        if (!s.last) s.mesh = scratch_mesh(remix, c, c.parts[part], level, mix(level.data(), level.size(), mix("scratches", 9, part_tag(c, part, true))));
+        s.last = frame_ + 1;
+        draw_mesh(remix, s.mesh, scratch_material(remix, d.new_bsdf), m, bones, 1.0f, true);
+    }
+    remixapi_MeshHandle scratch_mesh(remixapi_Interface& remix, const Car& c, const Part& p, const std::array<std::uint8_t, kBones>& level, std::uint64_t hash) {
+        std::vector<remixapi_HardcodedVertex> v;
+        std::vector<std::uint32_t> idx, bone;
+        std::vector<float> weight;
+        for (std::uint32_t t = 0; t + 2 < p.corners; t += 3) {
+            const FilePoint* s[3];
+            float hit[3], worst = 0, n[3] = {};
+            for (int k = 0; k < 3; ++k) {
+                s[k] = &c.points[p.first_point + c.corners[p.first_corner + t + std::uint32_t(k)]];
+                hit[k] = 0;
+                for (int j = 0; j < 4; ++j) if (s[k]->zone[j] < kBones) hit[k] += std::clamp(s[k]->share[j], 0.0f, 1.0f) * float(level[s[k]->zone[j]]) / kScratchLevels;
+                worst = std::max(worst, hit[k]);
+                for (int a = 0; a < 3; ++a) n[a] += s[k]->n[a];
+            }
+            if (worst < 0.08f) continue;
+            // laid on from the side the face looks to, the scratches along the car
+            const int side = std::fabs(n[0]) >= std::max(std::fabs(n[1]), std::fabs(n[2])) ? 0 : std::fabs(n[1]) >= std::fabs(n[2]) ? 1 : 2;
+            for (const int k : {0, 2, 1}) {   // (the file's front faces are the other way round)
+                remixapi_HardcodedVertex q = {};
+                for (int a = 0; a < 3; ++a) { q.position[a] = s[k]->p[a] + s[k]->n[a] * 0.0015f; q.normal[a] = s[k]->n[a]; }
+                q.texcoord[0] = side == 2 ? s[k]->p[0] : s[k]->p[2];
+                q.texcoord[1] = side == 1 ? s[k]->p[0] : s[k]->p[1];
+                q.color = std::uint32_t(255.0f * std::clamp(0.52f + 0.48f * std::sqrt(hit[k]), 0.0f, 1.0f) + 0.5f) << 24 | 0xFFFFFFu;
+                if (hit[k] < 0.02f) q.color = 0x40FFFFFFu;
+                idx.push_back(std::uint32_t(v.size()));
+                v.push_back(q);
+                float rest = 1.0f;
+                for (int j = 0; j < 4; ++j) {
+                    const float w = std::clamp(s[k]->share[j], 0.0f, 1.0f);
+                    weight.push_back(w);
+                    bone.push_back(std::min<std::uint32_t>(s[k]->zone[j], kBones - 1));
+                    rest -= w;
+                }
+                weight.push_back(std::max(rest, 0.0f));
+                bone.push_back(kBones - 1);
+            }
+        }
+        if (idx.empty()) return nullptr;
+        remixapi_MeshInfoSurfaceTriangles surf = {};
+        surf.vertices_values = v.data();
+        surf.vertices_count = v.size();
+        surf.indices_values = idx.data();
+        surf.indices_count = idx.size();
+        surf.skinning_hasvalue = 1;
+        surf.skinning_value.bonesPerVertex = kInfluences;
+        surf.skinning_value.blendWeights_values = weight.data();
+        surf.skinning_value.blendWeights_count = std::uint32_t(weight.size());
+        surf.skinning_value.blendIndices_values = bone.data();
+        surf.skinning_value.blendIndices_count = std::uint32_t(bone.size());
+        remixapi_MeshInfo mi = {};
+        mi.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
+        mi.hash = hash;
+        mi.surfaces_values = &surf;
+        mi.surfaces_count = 1;
+        remixapi_MeshHandle h = nullptr;
+        if (remix.CreateMesh(&mi, &h) == REMIXAPI_ERROR_CODE_SUCCESS) return h;
+        if (fails_++ < 5) log_("car " + c.name + ": CreateMesh failed for its scratches");
+        return nullptr;
+    }
+    remixapi_MaterialHandle scratch_material(remixapi_Interface& remix, bool new_bsdf) {
+        const std::uint64_t key = mix("b3car scratches", 15);
+        if (const auto known = made_.find(key); known != made_.end()) return known->second;
+        wchar_t picture[24] = {};
+        std::swprintf(picture, 24, L"0x%016llX", static_cast<unsigned long long>(kScratchTexture));
+        remixapi_MaterialInfoOpenPbrEXT pbr = {};
+        pbr.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPEN_PBR_EXT;
+        pbr.bodySize = 104;
+        pbr.revision = 1;
+        pbr.flags = REMIXAPI_OPEN_PBR_FLAG_USE_NEW_BSDF;
+        remixapi_MaterialInfoOpaqueEXT metal = opaque_info();
+        metal.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+        metal.albedoConstant = {1.0f, 1.0f, 1.0f};
+        metal.opacityConstant = 1.0f;
+        metal.roughnessConstant = 0.42f;
+        metal.metallicConstant = 0.7f;
+        metal.alphaTestType = 7;
+        metal.useDrawCallAlphaState = 1;   // (the vertices' alpha counts)
+        if (new_bsdf) metal.pNext = &pbr;
+        remixapi_MaterialInfo mi = {};
+        mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
+        mi.pNext = &metal;
+        mi.hash = key;
+        mi.albedoTexture = picture;
+        mi.spriteSheetRow = mi.spriteSheetCol = 1;
+        mi.filterMode = 1;
+        mi.wrapModeU = mi.wrapModeV = 1;
+        remixapi_MaterialHandle h = nullptr;
+        if (const remixapi_ErrorCode e = remix.CreateMaterial(&mi, &h); e != REMIXAPI_ERROR_CODE_SUCCESS) {
+            log_("CreateMaterial failed (error " + std::to_string(int(e)) + ") for the scratches");
+            h = nullptr;
+        }
+        return made_[key] = h;
+    }
+    // a cracked or broken window: what is left of the pane, and the cracks in front of it
+    void draw_damaged_window(remixapi_Interface& remix, Car& c, std::uint32_t part, const Draw& d, const float* m, bool bend, const remixapi_Transform* bones) {
+        Part& p = c.parts[part];
+        for (int cut = 0; cut <= (d.glass == 2 ? 1 : 0); ++cut)
+            if (!p.panes[cut][bend] && !p.panes_failed[cut][bend]) {
+                p.panes[cut][bend] = make_mesh(remix, c, {part}, bend, mix(&cut, sizeof cut, mix("pane", 4, part_tag(c, part, bend))), 1 + cut);
+                p.panes_failed[cut][bend] = !p.panes[cut][bend];
+            }
+        draw_mesh(remix, p.panes[d.glass == 2 ? 1 : 0][bend], damaged_glass(remix, c, p.material, d.glass, false, d.new_bsdf), m, bend ? bones : nullptr);
+        draw_mesh(remix, p.panes[0][bend], damaged_glass(remix, c, p.material, d.glass, true, d.new_bsdf), m, bend ? bones : nullptr, kCrackLift);
+    }
+    static FilePoint between(const FilePoint& a, const FilePoint& b) {
+        FilePoint o = {};
+        for (int k = 0; k < 3; ++k) { o.p[k] = 0.5f * (a.p[k] + b.p[k]); o.n[k] = 0.5f * (a.n[k] + b.n[k]); }
+        for (int k = 0; k < 2; ++k) o.t[k] = 0.5f * (a.t[k] + b.t[k]);
+        std::pair<float, std::uint8_t> z[8];
+        int n = 0;
+        for (const FilePoint* s : {&a, &b})
+            for (int k = 0; k < 4; ++k) {
+                if (s->share[k] <= 0.0f) continue;
+                int at = 0;
+                while (at < n && z[at].second != s->zone[k]) ++at;
+                if (at == n) z[n++] = {0.0f, s->zone[k]};
+                z[at].first += 0.5f * s->share[k];
+            }
+        std::sort(z, z + n, [](const auto& x, const auto& y) { return x.first > y.first; });
+        for (int k = 0; k < std::min(n, 4); ++k) { o.share[k] = z[k].first; o.zone[k] = z[k].second; }
+        return o;
+    }
+    // A window part for the glass pictures: every pane of it (its connected triangles) gets the impact near its own middle and the
+    // picture at a scale that fits the pane, so that a small window has its cracks and its hole too. `cut`: without the triangles in the hole.
+    static void shatter(const Car& c, const Part& p, bool cut, std::vector<FilePoint>& points, std::vector<std::uint32_t>& corners) {
+        points.assign(c.points.begin() + p.first_point, c.points.begin() + p.first_point + p.points);
+        const std::uint32_t* from = c.corners.data() + p.first_corner;
+        std::vector<std::uint32_t> pane(points.size());
+        for (std::uint32_t i = 0; i < pane.size(); ++i) pane[i] = i;
+        const auto top = [&pane](std::uint32_t i) { while (pane[i] != i) i = pane[i] = pane[pane[i]]; return i; };
+        std::map<std::array<long, 3>, std::uint32_t> places;   // (points at one place belong together: a seam in the normals or the picture)
+        for (std::uint32_t i = 0; i < points.size(); ++i) {
+            const float* a = points[i].p;
+            const auto [at, fresh] = places.try_emplace({std::lround(a[0] * 2000), std::lround(a[1] * 2000), std::lround(a[2] * 2000)}, i);
+            if (!fresh) pane[top(i)] = top(at->second);
+        }
+        for (std::uint32_t t = 0; t + 2 < p.corners; t += 3) { pane[top(from[t])] = top(from[t + 1]); pane[top(from[t + 1])] = top(from[t + 2]); }
+        struct Box { float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f}; };
+        std::map<std::uint32_t, Box> boxes;
+        for (std::uint32_t i = 0; i < points.size(); ++i) {
+            Box& b = boxes[top(i)];
+            for (int k = 0; k < 2; ++k) { b.lo[k] = std::min(b.lo[k], points[i].t[k]); b.hi[k] = std::max(b.hi[k], points[i].t[k]); }
+        }
+        for (std::uint32_t i = 0; i < points.size(); ++i) {
+            const Box& b = boxes[top(i)];
+            const float w = b.hi[0] - b.lo[0], h = b.hi[1] - b.lo[1], scale = std::clamp(std::min(w, h) / 0.55f, 0.55f, 1.6f);
+            const std::uint32_t seed = std::uint32_t(std::lround(w * 1000) * 31 + std::lround(h * 1000));
+            const float away[2] = {(fx_detail::unit(seed, 1) - 0.5f) * 0.3f * w, (fx_detail::unit(seed, 2) - 0.5f) * 0.2f * h};
+            for (int k = 0; k < 2; ++k) points[i].t[k] = (points[i].t[k] - 0.5f * (b.lo[k] + b.hi[k]) - away[k]) / scale + kGlassImpact;
+        }
+        if (!cut) { corners.assign(from, from + p.corners); return; }
+        // small triangles near the hole, then those inside it left out
+        std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> middles;
+        std::vector<std::array<std::uint32_t, 3>> todo;
+        for (std::uint32_t t = 0; t + 2 < p.corners; t += 3) todo.push_back({from[t], from[t + 1], from[t + 2]});
+        while (!todo.empty()) {
+            const std::array<std::uint32_t, 3> t = todo.back();
+            todo.pop_back();
+            float longest = 0, x = 0, y = 0;
+            int side = 0;
+            for (int k = 0; k < 3; ++k) {
+                const float *a = points[t[k]].t, *b = points[t[(k + 1) % 3]].t, d = std::hypot(a[0] - b[0], a[1] - b[1]);
+                if (d > longest) { longest = d; side = k; }
+                x += (a[0] - kGlassImpact) / 3;
+                y += (a[1] - kGlassImpact) / 3;
+            }
+            const float r = std::hypot(x, y);
+            if (longest > 0.03f && r - longest < 0.30f && points.size() < 60000) {
+                const std::uint32_t a = t[side], b = t[(side + 1) % 3], o = t[(side + 2) % 3];
+                const auto [at, fresh] = middles.try_emplace(std::minmax(a, b), std::uint32_t(points.size()));
+                if (fresh) points.push_back(between(FilePoint(points[a]), FilePoint(points[b])));
+                todo.push_back({a, at->second, o});
+                todo.push_back({at->second, b, o});
+                continue;
+            }
+            if (r > glass_hole(std::atan2(y, x) / 6.2831853f + 0.5f)) corners.insert(corners.end(), t.begin(), t.end());
+        }
+    }
+    void draw_mesh(remixapi_Interface& remix, remixapi_MeshHandle mesh, remixapi_MaterialHandle own, const float* m, const remixapi_Transform* bones, float larger = 1.0f, bool cut_by_vertices = false) {
         if (!mesh || !own) return;
         remixapi_InstanceInfo ii = {};
         ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
         ii.mesh = mesh;
         ii.doubleSided = 1;
         for (int r = 0; r < 3; ++r)
-            for (int k = 0; k < 4; ++k) ii.transform.matrix[r][k] = m[k * 4 + r];
+            for (int k = 0; k < 4; ++k) ii.transform.matrix[r][k] = m[k * 4 + r] * (k < 3 ? larger : 1.0f);
         remixapi_InstanceInfoMaterialOverrideEXT mo = {};
         mo.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_OVERRIDE_EXT;
         mo.material = own;
@@ -468,6 +768,22 @@ private:
         bt.boneTransforms_count = kBones;
         if (bones) mo.pNext = &bt;
         ii.pNext = &mo;
+        remixapi_InstanceInfoBlendEXT bl = {};
+        if (cut_by_vertices) {   // the picture's alpha x the vertices', kept from kCrackCut on (the numbers: RtTextureArgSource, DxvkRtTextureOperation, VkCompareOp)
+            bl.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT;
+            bl.alphaTestEnabled = 1;
+            bl.alphaTestReferenceValue = kCrackCut;
+            bl.alphaTestCompareOp = 6;
+            bl.textureColorArg1Source = bl.textureAlphaArg1Source = 1;
+            bl.textureColorArg2Source = bl.textureAlphaArg2Source = 2;
+            bl.textureColorOperation = 1;
+            bl.textureAlphaOperation = 3;
+            bl.tFactor = 0xFFFFFFFFu;
+            bl.srcColorBlendFactor = bl.srcAlphaBlendFactor = 1;
+            bl.writeMask = 0xF;
+            bl.pNext = ii.pNext;
+            ii.pNext = &bl;
+        }
         remix.DrawInstance(&ii);
         ++drawn_;
         bent_ += bones != nullptr;
@@ -495,8 +811,8 @@ private:
         const std::uint64_t tag = std::uint64_t(part) << 1 | (bend ? 1u : 0u);
         return mix(&tag, sizeof tag, mix(c.name.data(), c.name.size(), mix("b3car", 5)));
     }
-    // one mesh of these parts (of one material)
-    remixapi_MeshHandle make_mesh(remixapi_Interface& remix, const Car& c, const std::vector<std::uint32_t>& parts, bool bend, std::uint64_t hash) {
+    // one mesh of these parts (of one material). pane: a damaged window (shatter), 1 whole, 2 with its hole
+    remixapi_MeshHandle make_mesh(remixapi_Interface& remix, const Car& c, const std::vector<std::uint32_t>& parts, bool bend, std::uint64_t hash, int pane = 0) {
         std::vector<remixapi_HardcodedVertex> v;
         std::vector<std::uint32_t> idx, bone;
         std::vector<float> weight;
@@ -508,8 +824,14 @@ private:
         for (const std::uint32_t part : parts) {
             const Part& p = c.parts[part];
             const std::uint32_t base = std::uint32_t(v.size());
-            for (std::uint32_t i = 0; i < p.points; ++i) {
-                const FilePoint& s = c.points[p.first_point + i];
+            std::vector<FilePoint> own;
+            std::vector<std::uint32_t> own_corners;
+            if (pane) shatter(c, p, pane == 2, own, own_corners);
+            const FilePoint* from = pane ? own.data() : c.points.data() + p.first_point;
+            const std::uint32_t* corner = pane ? own_corners.data() : c.corners.data() + p.first_corner;
+            const std::size_t count = pane ? own.size() : p.points, ends = pane ? own_corners.size() : p.corners;
+            for (std::size_t i = 0; i < count; ++i) {
+                const FilePoint& s = from[i];
                 remixapi_HardcodedVertex q = {};
                 std::memcpy(q.position, s.p, sizeof s.p);
                 std::memcpy(q.normal, s.n, sizeof s.n);
@@ -528,9 +850,10 @@ private:
                 bone.push_back(kBones - 1);
             }
             // the file's front faces are counter-clockwise, Remix's the other way
-            for (std::uint32_t t = 0; t + 2 < p.corners; t += 3)
-                for (const std::uint32_t k : {t, t + 2, t + 1}) idx.push_back(base + c.corners[p.first_corner + k]);
+            for (std::size_t t = 0; t + 2 < ends; t += 3)
+                for (const std::size_t k : {t, t + 2, t + 1}) idx.push_back(base + corner[k]);
         }
+        if (idx.empty()) return nullptr;
         remixapi_MeshInfoSurfaceTriangles surf = {};
         surf.vertices_values = v.data();
         surf.vertices_count = v.size();
@@ -596,7 +919,7 @@ private:
         const std::wstring albedo = path(paint ? paint->albedo : m.albedo), rough = paint ? std::wstring() : path(m.rough_map), metal = path(paint ? paint->metal_map : m.metal_map),
                            normal = path(paint ? paint->normal : m.normal);
         auto use = [](const std::wstring& s) { return s.empty() ? nullptr : s.c_str(); };
-        remixapi_MaterialInfoOpaqueEXT opaque = {};
+        remixapi_MaterialInfoOpaqueEXT opaque = opaque_info();
         opaque.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
         opaque.roughnessTexture = use(rough);
         opaque.metallicTexture = use(metal);
@@ -678,6 +1001,8 @@ private:
     std::vector<Group> groups_;      // this frame's first waiting_ of them are in use
     std::size_t waiting_ = 0;
     std::unordered_map<std::uint64_t, Joined> joined_;   // by the car and its draws
+    struct Scratched { remixapi_MeshHandle mesh = nullptr; std::uint64_t last = 0; };   // last: the frame it was drawn in
+    std::unordered_map<std::uint64_t, Scratched> scratched_;   // by the part and how hard its zones are hit
     std::uint64_t frame_ = 0;
     bool join_ = true;
     unsigned drawn_ = 0, bent_ = 0, joined_count_ = 0;

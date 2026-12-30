@@ -11,7 +11,7 @@ if [ "$T" = windows ]; then
 else
   CXX=${CXX:-g++}; CC=${CC:-gcc}; INC=$(pkg-config --cflags sdl3); LINK="$(pkg-config --libs sdl3) -lz -ldl -lpthread"; EXE=$OUT/burnout3-rtx
 fi
-export CXX CC INC OUT T; F="-O2 -DNDEBUG -MMD -Iinclude -Isrc -ffile-prefix-map=$PWD=."; export F
+export CXX CC INC OUT T; F="-O2 -DNDEBUG -DB3_US_DISC_ONLY=1 -MMD -Iinclude -Isrc -ffile-prefix-map=$PWD=."; export F
 one(){ o=$OUT/obj-$T/$(echo "$1" | tr / _).o; [ "$o" -nt "$1" ] && ! sed 's/^[^:]*://; s/\\$//' "${o%.o}.d" | tr ' ' '\n' | sed '/^$/d' | xargs -r -I{} find {} -newer "$o" 2>/dev/null | grep -q . && return 0
   case $1 in *.c) $CC $F -std=gnu11 -w $INC -c "$1" -o "$o";; *) $CXX $F -std=c++20 -Wall -Wextra $INC ${LISTDEF:-} -c "$1" -o "$o";; esac; }
 export -f one; printf '%s\n' $SRC src/b3asset/chd_libchdr.c | xargs -P "${JOBS:-6}" -I{} bash -c 'one {} || exit 255'

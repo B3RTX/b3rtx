@@ -76,7 +76,13 @@ bool log_shows_guard_overrun(const std::string& path) {
     return false;
 }
 
-Settings safe_settings(Settings s) {
+Settings safe_settings(Settings s, bool remix) {
+    if (remix) {
+        s.fullscreen = false;
+        s.vsync = true;
+        s.frame_cap = 0;
+        return s;
+    }
     s = with_preset(s, Preset::kLow);
     s.msaa = 1;
     s.filter = Filter::kBilinear;
@@ -91,6 +97,7 @@ Settings safe_settings(Settings s) {
     s.frames_in_flight = -1;
     s.dither = false;
     s.ps2_output = false;   // ps2out
+    s.hdr = false;          // hdr (GitHub #44)
     s.ps2_texture_lod = false;   // texlod
     s.ps2_reflection_map = false;   // spheremap
     return s;

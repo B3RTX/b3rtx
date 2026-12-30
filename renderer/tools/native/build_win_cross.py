@@ -81,12 +81,13 @@ def main():
     rflags = absolutise(['-std=c++20', '-O2', '-DNDEBUG', '-Wall', '-Wextra', '-ffp-contract=off', '-Iinclude',
                          '-Isrc/b3gfx']) + ['-I' + os.path.join(msys, 'include')]
     if a.remix:
-        rflags += ['-DB3GFX_REMIX=1']
+        rflags += ['-DB3GFX_REMIX=1', '-DB3_US_DISC_ONLY=1']   # (B3 RTX takes the US disc only: no recipes of gen/usprogram)
     rsrcs = sorted('src/b3replay/' + f for f in os.listdir(os.path.join(PORT, 'src/b3replay'))
                    if f.endswith('.cpp') and f != 'main.cpp')
     rsrcs += ['src/b3gfx/b3gfx_sdl.cpp', 'src/b3view/scene.cpp', 'src/b3view/carscene.cpp', 'src/b3view/crashscene.cpp',
               'src/b3view/sun.cpp', 'src/native/input_keys.cpp', 'src/native/input_report.cpp',
-              'src/native/input_bindings.cpp', 'src/b3mod/codemod.cpp', 'src/b3mod/mods.cpp']
+              'src/native/input_bindings.cpp', 'src/b3mod/codemod.cpp', 'src/b3mod/mods.cpp',
+              'src/b3launcher/showroom.cpp']   # (the game's car names)
     rsrcs += ['src/b3settings/' + f for f in ('settings.cpp', 'safemode.cpp', 'page.cpp', 'menu.cpp')]
     rsrcs += ['src/b3report/' + f for f in ('zip.cpp', 'bug_report.cpp', 'sysinfo.cpp')]
     rsrcs += sorted('src/b3asset/' + f for f in os.listdir(os.path.join(PORT, 'src/b3asset')) if f.endswith('.cpp'))

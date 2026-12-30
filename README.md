@@ -51,7 +51,7 @@ Every package below is downloaded automatically by the installer:
 ### Requirements
 - **OS:** Windows 10 or 11, or Linux
 - **GPU:** Ray-tracing-capable graphics card: **NVIDIA RTX 2000 series or newer**, **AMD Radeon RX 6000 series or newer**, or **any Intel Arc card** (more than 8 GB VRAM recommended; see [Performance](#performance))
-- **Storage:** About 35 GB of free disk space
+- **Storage:** About 37 GB of free disk space
 - **Game copy:** A disc image (`.iso`, `.bin`, or `.chd`) made from your own PS2 NTSC-U (`SLUS-21050`) disc
 
 ### Steps
@@ -59,12 +59,13 @@ Every package below is downloaded automatically by the installer:
    - **Windows:** SmartScreen may warn about an unknown publisher. Choose **More info**, then **Run anyway**.
    - **Linux:** Allow the file to run first: `chmod +x B3-RTX-linux`
 2. Choose your disc image and an install folder, then click **Install**.
-   - The installer downloads about 15 GB. If your connection drops, start it again to resume where it left off.
+   - The installer downloads about 17 GB. If your connection drops, start it again to resume where it left off.
 3. Click **Play**. The very first launch takes a few minutes to compile shaders and prepare graphics.
 
 > [!NOTE]
 > - **Separate game port:** The installer downloads the native PC port from [burnout3-native](https://github.com/u0rhs/burnout3-native)'s release page; it is not hosted here. A small number of effect textures are generated locally from your disc image on your own PC.
-> - **Updates & saves:** Run the installer again anytime to check for updates. Save files are stored in the `saves` folder inside your installation.
+> - **Updates:** The launcher tells you when an update is out. Click **Update** to get it; your saves and settings stay.
+> - **Saves:** Save files are stored in the `saves` folder inside your installation. **Bring over my saves** copies the ones from your own burnout3-native.
 
 ### In-Game Controls
 
@@ -75,6 +76,16 @@ Every package below is downloaded automatically by the installer:
 | <kbd>Alt</kbd>+<kbd>X</kbd> | Open the RTX Remix menu |
 
 The blur at high speed can be made stronger, weaker, or switched off with **SPEED BLUR** in the game's settings (it needs **MOTION BLUR** on).
+
+## Questions & Answers
+
+**I already play with burnout3-native. Are my saves, settings, and mods brought over?**
+- **Saves:** Click **Bring over my saves** in the launcher. It copies them, so your own installation stays as it is. Saves that were already in B3 RTX are kept in `saves/backups`.
+- **Settings, controls, and mods:** On Windows, both use the same ones, so there is nothing to do. On Linux, **Bring over my saves** copies them too.
+- Settings that have no effect with path tracing are hidden, and HD texture packs are not used, because B3 RTX has its own textures.
+
+**Can I use my own copy or another version of burnout3-native?**
+- No. The renderer only works with the exact version it was built for, which is now **1.6.1**. The installer downloads that version into its own folder and leaves yours alone.
 
 ## Performance
 
@@ -147,7 +158,7 @@ Players do not need to build anything: the installer downloads prebuilt files au
 <details>
 <summary>Developer build instructions (Linux)</summary>
 
-`renderer/` holds the source for `b3render.dll` (the path-traced renderer) and the installer. It is based on `burnout3-native` 1.5.2 (commit `927bea39372108609978805dd7fd2bffc8db23cc`) with our changes, trimmed to only the files those two programs need. None of the game's own code is included.
+`renderer/` holds the source for `b3render.dll` (the path-traced renderer) and the installer. It is based on `burnout3-native` 1.6.1 (commit `3c9edbfe49825838a718f2c4c149d4ab2672a4df`) with our changes, trimmed to only the files those two programs need. None of the game's own code is included.
 
 ```bash
 cd renderer

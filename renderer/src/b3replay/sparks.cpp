@@ -1,4 +1,5 @@
 #include "b3port/spawn.h"   // spawnsafe
+#include "b3port/usable_threads.h"   // weakcpu
 #include "sparks.h"
 
 #include <algorithm>
@@ -80,8 +81,30 @@ int particle_layer_level(int setting, bool full) {
     return setting >= 3 ? 2 : 1;
 }
 
+float clone_unit(std::uint32_t id, int clone, int lane) {
+    const std::uint32_t h = particle_id(id, 0x51EDu + std::uint32_t(clone), std::uint32_t(lane));
+    return float(h & 0xFFFFFFu) / float(0x7FFFFF) - 1.0f;
+}
+
+void clone_blocks(std::uint32_t* words, int blocks, std::uint32_t base, int clone) {
+    for (int b = 0; b < blocks; ++b)
+        for (int j = 0; j < 4; ++j) {
+            std::uint32_t* w = words + 36 * b;
+            if (bitsf(w[j]) <= -9000.0f) continue;   // never used / dropped: stays dead
+            const std::uint32_t id = base + std::uint32_t(4 * b + j);
+            std::uint32_t* p = w + 4 + 8 * j;
+            std::uint32_t* v = w + 8 + 8 * j;
+            const float ang = kCloneSpread * clone_unit(id, clone, 0), sc = 1.0f + 0.2f * clone_unit(id, clone, 1);
+            const float ca = std::cos(ang), sa = std::sin(ang), vx = bitsf(v[0]), vz = bitsf(v[2]);
+            v[0] = fbits((vx * ca - vz * sa) * sc);
+            v[2] = fbits((vx * sa + vz * ca) * sc);
+            p[0] = fbits(bitsf(p[0]) + kCloneOffset * clone_unit(id, clone, 2));
+            p[2] = fbits(bitsf(p[2]) + kCloneOffset * clone_unit(id, clone, 3));
+        }
+}
+
 bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector<b3gfx::Vertex>& verts, std::vector<std::uint32_t>& idx,
-                  SparkStats* stats, int level) {
+                  SparkStats* stats, int level, int clones) {
     using namespace b3asset;
     if (level <= 0) return false;
     if (!c.sparks_valid || !c.history_valid || !c.history) return false;
@@ -134,7 +157,7 @@ bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector
                 const auto& rec = s->rec[b][bt.ring];
                 if (std::size_t(bt.first + bt.blocks) * 0x90 > rec.size()) continue;
                 units.push_back(Unit{statics.back().get(), s.get(), b, intervals, bt, std::uint32_t(a), std::uint32_t(bt.ring) * 65536u + std::uint32_t(bt.first) * 4u, {}, {}});
-                work += std::size_t(bt.blocks) * std::size_t(intervals);
+                work += std::size_t(bt.blocks) * std::size_t(intervals) * std::size_t(1 + std::max(0, clones));
             }
         }
     }
@@ -153,8 +176,17 @@ bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector
                     if (!particle_kept(level, particle_id(u.array, std::uint32_t(u.b), u.slot + std::uint32_t(4 * b + j)))) words[std::size_t(36 * b + j)] = dead;
         }
         const std::uint32_t rgba = std::uint32_t(u.bt.rgbaq);   // R G B A bytes (Q in the high word)
+        // extraparticles: each clone pass draws the batch again from a copy with every spark turned and moved (clone_blocks)
+        std::vector<std::uint32_t> moved;
+        for (int pass = 0; pass <= std::max(0, clones); ++pass) {
+        const std::uint32_t* wp = words.data();
+        if (pass > 0) {
+            moved = words;
+            clone_blocks(moved.data(), u.bt.blocks, (u.array << 24) ^ (std::uint32_t(u.b) << 23) ^ u.slot, pass);
+            wp = moved.data();
+        }
         for (int k = 0; k < u.intervals; ++k) {
-            spark_segments(*u.st, k, u.bt.itop, words.data(), u.bt.blocks, segs);
+            spark_segments(*u.st, k, u.bt.itop, wp, u.bt.blocks, segs);
             if (segs.empty()) continue;
             spark_project(*u.st, k, segs, quads, &culled, false);
             u.segments += int(segs.size());
@@ -176,10 +208,17 @@ bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector
                 u.i.insert(u.i.end(), tri, tri + 6);
             }
         }
+        }
     };
     // threads only for heavy ticks (a crash's tens of thousands of sparks): a few thousand block-intervals build in < 1 ms
-    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned hw = unsigned(std::max(1, b3port::usable_threads()));   // weakcpu: the processors this process may use
     const unsigned nthreads = work >= 4096 && units.size() > 1 ? std::min<unsigned>({8u, std::max(1u, hw / 2), unsigned(units.size())}) : 1u;
+    if (work >= 4096) {   // weakcpu: the first heavy tick says how wide it was built (once a run)
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true))
+            std::fprintf(stderr, "[b3live] sparks: a heavy tick (%zu units) built on %u thread%s (this process may use %u processors)\n",
+                         units.size(), nthreads, nthreads == 1 ? "" : "s", hw);
+    }
     if (nthreads > 1) {
         std::atomic<std::size_t> next{0};
         auto worker = [&]() { for (std::size_t k; (k = next.fetch_add(1)) < units.size();) build(units[k]); };
@@ -204,8 +243,125 @@ bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector
     return verts.size() > v0;
 }
 
+void NewSparks::take(const ContactFx& c, int level, std::vector<b3gfx::FrameParams::Spark>& out) {
+    out.clear();
+    if (!c.sparks_valid || !c.history) { known_ = false; return; }
+    float now;
+    std::memcpy(&now, c.history->data() + 0x50, 4);   // the newest frame's time (row[5][0], as build_sparks)
+    const float last = last_;
+    const bool goes_on = known_ && now >= last && now - last < 0.5f;
+    known_ = true;
+    last_ = now;
+    if (!goes_on || now == last || level <= 0) return;
+    const bool is_crash = c.spark_statics[0xC] != 0;
+    for (int a = 0; a < 6; ++a) {
+        const auto& s = c.sparks[a];
+        if (!s) continue;
+        for (int b = 0; b < (is_crash ? 2 : 1); ++b)
+            for (int ring = 0; ring < 4; ++ring) {
+                const auto& rec = s->rec[b][ring];
+                for (std::size_t q = 0; q + 0x90 <= rec.size(); q += 0x90)
+                    for (std::uint32_t j = 0; j < 4; ++j) {
+                        float born;
+                        std::memcpy(&born, rec.data() + q + 4 * j, 4);
+                        if (!(born > last && born <= now)) continue;
+                        if (!particle_kept(level, particle_id(std::uint32_t(a), std::uint32_t(b), std::uint32_t(ring) * 65536u + std::uint32_t(q / 0x90) * 4u + j))) continue;
+                        b3gfx::FrameParams::Spark k;
+                        std::memcpy(k.pos, rec.data() + q + 0x10 + 0x20 * j, sizeof k.pos);
+                        std::memcpy(k.vel, rec.data() + q + 0x20 + 0x20 * j, sizeof k.vel);
+                        k.kind = std::uint8_t(a);
+                        k.born = born;
+                        std::memcpy(&k.bounce_y, rec.data() + q + 0x1C + 0x20 * j, 4);
+                        std::memcpy(&k.bounce_vy, rec.data() + q + 0x2C + 0x20 * j, 4);
+                        std::memcpy(k.rgb, s->params + 0x10 * ring, sizeof k.rgb);
+                        std::memcpy(&k.life, s->params + 0x40 + 4 * ring, 4);
+                        std::memcpy(&k.gravity, s->params + 0x50, 4);
+                        out.push_back(k);
+                    }
+            }
+    }
+}
+
+void NewParticles::fresh(std::vector<float>& seen, const std::vector<float>& births, float clock, bool goes_on, std::vector<std::uint32_t>& out) {
+    out.clear();
+    if (goes_on && seen.size() == births.size())
+        for (std::size_t k = 0; k < births.size(); ++k)
+            if (births[k] != seen[k] && births[k] > clock - 0.5f && births[k] < clock + 0.5f) out.push_back(std::uint32_t(k));
+    seen = births;
+}
+
+void NewParticles::take(const ContactFx& c, float now, int smoke_level, int debris_level, std::vector<b3gfx::FrameParams::Particle>& out,
+                        std::vector<b3gfx::FrameParams::Spark>& sparks) {
+    out.clear();
+    const bool goes_on = known_ && now >= last_ && now - last_ < 0.5f;
+    if (goes_on && now == last_) return;   // the same tick again
+    known_ = true;
+    last_ = now;
+    const bool crash = c.scrapes_valid && c.scrape_gate;
+    for (std::uint32_t a = 0; a < 24; ++a)
+        for (std::uint32_t b = 0; b < 2; ++b) {
+            std::vector<float>& seen = particles_[a][b];
+            const auto& s = c.particles[a];
+            const std::uint32_t capy = c.particles_valid && s ? rd32(s->head + (b == 0 ? 0xE8 : 0x114) + 0x14) : 0;
+            if (capy == 0 || s->rec[b].size() != b3asset::particle_bank_bytes(capy)) { seen.clear(); continue; }
+            const std::uint8_t* rec = s->rec[b].data();   // capacity x {position, birth}, x {velocity / 512, spin} (s16), x {light, light, alpha, size} (bytes)
+            births_.resize(capy);
+            for (std::uint32_t k = 0; k < capy; ++k) std::memcpy(&births_[k], rec + 16 * k + 12, 4);
+            float clock;
+            std::memcpy(&clock, s->head + 0x7C, 4);
+            fresh(seen, births_, clock, goes_on, new_);
+            if (new_.empty() || !b3asset::particle_bank_dispatched(s->head, int(b), crash, c.particle_skip, s->params[0x5D])) continue;
+            const int level = a < 6 || b == 1 ? debris_level : smoke_level;
+            for (std::uint32_t k : new_) {
+                if (!particle_kept(level, particle_id(a + 8u, b, k))) continue;
+                b3gfx::FrameParams::Particle p;
+                std::int16_t v[3];
+                std::memcpy(p.pos, rec + 16 * k, sizeof p.pos);
+                std::memcpy(v, rec + 16 * capy + 8 * k, sizeof v);
+                for (int i = 0; i < 3; ++i) p.vel[i] = float(v[i]) / 512.0f;
+                p.alpha = float(rec[24 * capy + 4 * k + 2]) / 255.0f;
+                p.size = float(rec[24 * capy + 4 * k + 3]) / 255.0f;
+                p.kind = std::uint8_t(a);
+                out.push_back(p);
+            }
+        }
+    for (std::uint32_t a = 0; a < 4; ++a) {
+        const auto& s = c.popcorn[a];
+        if (!c.popcorn_valid || !s || s->rec.empty()) { popcorn_[a].clear(); continue; }
+        births_.resize(s->rec.size() / 0x90 * 4);
+        for (std::size_t k = 0; k < births_.size(); ++k) std::memcpy(&births_[k], s->rec.data() + k / 4 * 0x90 + 4 * (k % 4), 4);
+        fresh(popcorn_[a], births_, now, goes_on, new_);
+        if (!crash) continue;
+        for (std::uint32_t k : new_) {
+            if (!particle_kept(debris_level, particle_id(a, 2u, k))) continue;
+            const std::uint8_t* q = s->rec.data() + k / 4 * 0x90 + 0x10 + 0x20 * (k % 4);
+            if (a == 0) {
+                b3gfx::FrameParams::Spark p;
+                std::memcpy(p.pos, q, sizeof p.pos);
+                std::memcpy(p.vel, q + 0x10, sizeof p.vel);
+                std::memcpy(&p.bounce_y, q + 0x0C, 4);
+                std::memcpy(&p.bounce_vy, q + 0x1C, 4);
+                p.born = births_[k];
+                const std::uint32_t prm = rd32(s->head + 0x30) & ~0x30000000u;
+                const std::uint8_t* par = c.popcorn_params + (prm >= 0x4A4DB0 && prm < 0x4A4DB0 + 4 * 0x50 ? (prm - 0x4A4DB0) / 0x50 * 0x50 : 0);
+                std::memcpy(&p.life, par + 0x0C, 4);
+                std::memcpy(p.rgb, par + 0x14, sizeof p.rgb);
+                std::memcpy(&p.gravity, s->head + 0x10, 4);
+                sparks.push_back(p);
+                continue;
+            }
+            b3gfx::FrameParams::Particle p;
+            std::memcpy(p.pos, q, sizeof p.pos);
+            std::memcpy(p.vel, q + 0x10, sizeof p.vel);
+            p.size = p.alpha = 1.0f;
+            p.kind = std::uint8_t(23 + a);
+            out.push_back(p);
+        }
+    }
+}
+
 int build_popcorn(const ContactFx& c, const Camera& game, const std::uint32_t trail_cam[10][4], float now, const Camera& view,
-                  std::vector<b3gfx::Vertex>& verts, std::vector<std::uint32_t>& idx, std::vector<PopcornDraw>& draws, int level) {
+                  std::vector<b3gfx::Vertex>& verts, std::vector<std::uint32_t>& idx, std::vector<PopcornDraw>& draws, int level, int clones) {
     using namespace b3asset;
     if (!c.popcorn_valid || !game.valid || level <= 0) return 0;
     // the RwCamera inputs from the captured game camera (the interpreter check, b3vucheck_popcorn --capture, is exact
@@ -248,7 +404,9 @@ int build_popcorn(const ContactFx& c, const Camera& game, const std::uint32_t tr
         for (const PopcornBatch& b : popcorn_batches(capy)) {
             if (std::size_t(b.first + b.blocks) * 0x90 > s->rec.size()) continue;
             std::vector<std::uint32_t> words(std::size_t(b.blocks) * 36);
+            for (int pass = 0; pass <= std::max(0, clones); ++pass) {   // extraparticles: the clone passes (clone_blocks)
             std::memcpy(words.data(), s->rec.data() + std::size_t(b.first) * 0x90, words.size() * 4);
+            if (pass > 0) clone_blocks(words.data(), b.blocks, (std::uint32_t(a) << 24) ^ (2u << 22) ^ (std::uint32_t(b.first) * 4u), pass);
             parts.clear();
             popcorn_particles(su, words.data(), b.blocks, nullptr, parts);   // nullptr: each particle at its own position
             if (parts.empty()) continue;
@@ -291,6 +449,7 @@ int build_popcorn(const ContactFx& c, const Camera& game, const std::uint32_t tr
                 idx.insert(idx.end(), tri, tri + 6);
                 ++sprites;
             }
+            }
         }
         d.count = std::uint32_t(idx.size()) - d.first;
         if (d.count > 0) draws.push_back(d);
@@ -302,6 +461,17 @@ namespace {
 struct KeepCtx {
     int smoke_level, debris_level;
 };
+// extraparticles: a particle record's moved copy: its position spread around the original's (debris and glass less than smoke
+// and fire: the arrays 0..5) and its spawn time shifted a little, so the copy is at another point of the same path / growth
+void particle_clone(void*, int array, int bank, int slot, int clone, float rec[4]) {
+    const std::uint32_t id = particle_id(std::uint32_t(array) + 8u, std::uint32_t(bank), std::uint32_t(slot));
+    const bool debris = array < 6;
+    const float r = debris ? kCloneDebrisSpread : kCloneSmokeSpread;
+    rec[0] += r * clone_unit(id, clone, 0);
+    rec[1] += 0.5f * r * clone_unit(id, clone, 1);
+    rec[2] += r * clone_unit(id, clone, 2);
+    rec[3] += (debris ? 0.04f : 0.08f) * clone_unit(id, clone, 3);
+}
 bool particle_array_is_debris(int array) { return array < 6; }   // fxdebris, fxgravel, fxsnow, fxglass: the debris family
 int particle_level_of(const KeepCtx& k, int array, int bank) { return (bank == 1 || particle_array_is_debris(array)) ? k.debris_level : k.smoke_level; }
 bool particle_keep(void* user, int array, int bank, int slot) {
@@ -312,7 +482,7 @@ bool particle_keep(void* user, int array, int bank, int slot) {
 
 bool build_particles(const ContactFx& c, bool crash, int smoke_level, int debris_level, b3asset::ParticleVu& vu,
                      std::vector<b3gfx::Vertex>& verts, std::vector<std::uint32_t>& idx, std::vector<ParticleDraw>& draws,
-                     ParticleBuildStats* stats) {
+                     ParticleBuildStats* stats, int clones) {
     using namespace b3asset;
     if (!c.particles_valid || !c.particle_cam || !vu.loaded() || (smoke_level <= 0 && debris_level <= 0)) return false;
     ParticleArrayIn in[kParticleArrays];
@@ -338,7 +508,9 @@ bool build_particles(const ContactFx& c, bool crash, int smoke_level, int debris
     ParticleStats ps;
     std::string why;
     const bool thin = smoke_level < 3 || debris_level < 3;
-    if (!vu.run(c.particle_cam->data(), in, pk, &ps, &why, thin ? &particle_keep : nullptr, const_cast<KeepCtx*>(&kc))) return false;
+    if (!vu.run(c.particle_cam->data(), in, pk, &ps, &why, thin ? &particle_keep : nullptr, const_cast<KeepCtx*>(&kc), -1e30f, clones,
+                clones > 0 ? &particle_clone : nullptr))
+        return false;
     if (stats) { stats->vu = ps; }
     const std::size_t i0 = idx.size();
     (void)i0;
